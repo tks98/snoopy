@@ -1309,7 +1309,7 @@ func privatePcap(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Rename(f.Name(), path); err != nil {
+	if err := errors.Join(output.GiveToSudoUser(f), os.Rename(f.Name(), path)); err != nil {
 		_ = f.Close()
 		_ = os.Remove(f.Name())
 		return nil, err

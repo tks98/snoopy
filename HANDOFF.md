@@ -204,8 +204,13 @@ signature finding against real binaries (see
   The original PID and start time identify the root throughout setup.
   A zombie leader with live sibling threads still counts as alive. The
   poller retries failed registrations even after the first map-full warning.
-  The no-BTF path reads the name anew for each event. Long name decisions
-  also expire after one event so PID reuse and exec cannot inherit them.
+  The no-BTF path reads the name anew for each event, unless the main thread
+  made the call: its name is the process's. So are long names' matches, so
+  that PID reuse and exec cannot inherit them. Only for a process that has
+  exited does the last answer stand, for `maxMatchAge`, and failing that the
+  thread's name: a short-lived client's events are often read after it's gone.
+  A long name's process that was gone before its first event was read is left
+  out, as its 15 bytes don't tell it from another program.
 - **Process discovery** caches up to 4,096 inspection results. The tracer
   supplies `Watcher.IsAttached` from the live probe table so a failed or
   retired attachment can be retried. Delayed rescans share one timer
@@ -263,7 +268,10 @@ signature finding against real binaries (see
   CAP_SYS_ADMIN.
 - **pcap:** streams are keyed by 4-tuple. If both ends are traced, only the
   first endpoint seen is written. A change of owner on the same side
-  starts a new synthetic handshake. Synthetic ports are handed out sequentially,
+  starts a new synthetic handshake. TLS inside TLS (an HTTPS proxy) looks the
+  same, since both connections are on one socket: there the outer one's
+  plaintext is TLS records (`isTLSRecord`), and its calls are left out once
+  the inner one has begun. Synthetic ports are handed out sequentially,
   and the least recently used of 16384 streams is evicted.
 - **HTTP/2** (`internal/output/http2.go`) is decoded per (pid, connection,
   direction) from the connection preface on, as a byte stream: frames can
@@ -554,6 +562,9 @@ signature finding against real binaries (see
   `wsPart.Rest`. HAR ends a CONNECT's exchange at its 2xx response
   (`harEntry.tunnel`), so `--requests` prints its line then, and the
   streaming line never fires for it.
+  On HTTP/2, the request's write can return after its response was read, so
+  the response can come first: `http2Conn.wsAnswers` holds it until then, as
+  `wsLate` does for HTTP/1.1. HTTP/3's packets are seen before they're sent.
   `TestWebSocket` (an integration test in `package tracer_test`, since
   output imports tracer) checks a real library, coder/websocket in
   `internal/tracer/testdata/wsgo`, with context takeover, and
@@ -623,7 +634,8 @@ signature finding against real binaries (see
 - **`--grep`** matches after decoding and redaction (`decoded.matches`),
   and marks what it doesn't match `filteredOut`, as the HTTP filters do.
 - **HTTP filtering** pairs completed headers, including HTTP/1 headers
-  split across calls. It removes unrelated segments before grep or display
+  split across calls, and those whose end wasn't captured (`cutHead`): waiting
+  for it would pair the next message's in their place. It removes unrelated segments before grep or display
   and drops the raw copy of a mixed call. After HTTP/2 synchronization,
   unknown extensions are skipped by length. PUSH_PROMISE still updates
   HPACK, and DATA padding is excluded from payload counts.
@@ -631,7 +643,8 @@ signature finding against real binaries (see
   writers and copies mutable entry state under a separate lock. Encoding
   and atomic replacement can proceed while events arrive. Only matching
   exchanges consume entry slots. Final write and close errors reach the CLI.
-  Pcap destinations also use fresh private files.
+  Pcap destinations also use fresh private files. Under sudo, both are given
+  to the user who ran it (`GiveToSudoUser`).
 - **Kubernetes** resolves forwarded output flags before launching sessions.
   Request summaries merge by line. Finite runs disable follow. Managed pods
   are excluded at selection and during follow. A failed session cancels

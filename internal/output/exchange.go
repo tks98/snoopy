@@ -317,6 +317,8 @@ func (c *exConn) headers(dir tracer.Direction, stream uint64, fields []hpack.Hea
 	}
 	e := c.streams.get(stream)
 	switch {
+	case method == "CONNECT" && e != nil && e.method == "" && e.reqDir == dir:
+		e.method, e.path = method, path // its response came first (see http2Conn.wsAnswers)
 	case method != "":
 		e = &exchange{method: method, path: path, reqDir: dir}
 		c.streams.set(stream, e)

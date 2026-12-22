@@ -31,5 +31,9 @@ reject test TestExample echo '--- SKIP: TestExample (0.00s)'
 reject test TestExample echo '--- PASS: TestExampleDifferent (0.00s)'
 reject test TestExample printf '    --- SKIP: TestExample/sub (0.00s)\n--- PASS: TestExample (0.00s)\n'
 reject test TestExample bash -c 'echo PRIVATE >&2; echo "--- PASS: TestExample (0.00s)"; exit 1'
+reject test TestExample printf '=== RUN   TestExample\n    some_test.go:12: PRIVATE\nPRIVATE\n--- FAIL: TestExample (0.00s)\n'
+grep -q 'at some_test.go:12:' "$tmp/log"
+grep -q 'FAIL: TestExample' "$tmp/log"
 "$check" test TestExample printf 'PRIVATE\n--- PASS: TestExample (0.00s)\n' > "$tmp/log" 2>&1
-test "$(cat "$tmp/log")" = 'TestExample passed'
+grep -qx 'TestExample passed' "$tmp/log"
+if grep -q PRIVATE "$tmp/log"; then exit 1; fi

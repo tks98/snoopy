@@ -393,11 +393,20 @@ func (h *HAR) headers(c *harConn, ev *tracer.Event, dir tracer.Direction, stream
 	e := c.streams.get(stream)
 	switch {
 	case method != "":
-		e = h.newEntry(ev, version, dir)
+		// A CONNECT's write can return after its response was read (see
+		// http2Conn.wsAnswers): then it's the request of that entry.
+		late := method == "CONNECT" && e != nil && !e.req.seen && !e.ended && e.reqDir == dir
+		if !late {
+			e = h.newEntry(ev, version, dir)
+		}
 		e.req = harMessage{seen: true, method: method, target: path, authority: authority, scheme: cmpOr(scheme, "https"),
 			version: version, headers: headers}
 		h.retain(e)
 		c.streams.set(stream, e)
+		if late && e.resp.status >= 200 && e.resp.status < 300 {
+			e.tunnel = cmpOr(headerValue(headers, ":protocol"), "tunnel")
+			h.ended(e)
+		}
 	case status != "":
 		n, _ := strconv.Atoi(status)
 		if n >= 100 && n < 200 && n != 101 {
@@ -569,7 +578,7 @@ func (h *HAR) WriteFile(path string) error {
 	h.saved = nil // even a failed write must be retried
 	bw := bufio.NewWriter(f)
 	err = h.snapshot().encode(bw)
-	err = errors.Join(err, bw.Flush())
+	err = errors.Join(err, bw.Flush(), GiveToSudoUser(f))
 	info, statErr := f.Stat()
 	if err = errors.Join(err, statErr, f.Close()); err != nil {
 		return err

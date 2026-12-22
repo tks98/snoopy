@@ -124,14 +124,14 @@ func traceWebSocket(t *testing.T, name string, args, env []string, messages ...s
 	}
 	var got map[string]int
 	var stats wsStats
+	var errs []string
 	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
 		mu.Lock()
 		evs := slices.Clone(events)
 		mu.Unlock()
-		var errs []string
 		got, stats, errs = decodeWebSocket(t, evs)
 		if len(errs) > 0 {
-			t.Fatalf("decoding failed: %q (%+v)", errs, stats)
+			continue // an earlier call from another CPU may be still to come
 		}
 		// The close frame is the client's, written and read; the handshake's
 		// response is written and read; context takeover compresses every
@@ -144,6 +144,9 @@ func traceWebSocket(t *testing.T, name string, args, env []string, messages ...s
 			}
 			return
 		}
+	}
+	if len(errs) > 0 {
+		t.Fatalf("decoding failed: %q (%+v)", errs, stats)
 	}
 	t.Errorf("messages by length: got %v, want %v (%+v)", lengths(got), lengths(want), stats)
 }

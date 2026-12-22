@@ -16,8 +16,12 @@ fetch)
 	;;
 test)
 	# Read the entire verbose Go test output so pipefail also sees a
-	# nonzero exit after PASS. Never copy captured traffic to the log.
+	# nonzero exit after PASS. Never copy captured traffic to the log:
+	# only which tests ran, and where they failed.
 	if ! "$@" 2>&1 | awk -v name="$name" '
+		$1 == "---" && $2 ~ /^(PASS|FAIL|SKIP):$/ && $3 ~ /^Test[A-Za-z0-9_\/]*$/ { print "  " $2, $3 }
+		match($0, /^ *[a-z0-9_]+_test\.go:[0-9]+:/) { at = substr($0, 1, RLENGTH); gsub(/ /, "", at); print "  at " at }
+		/^panic: test timed out/ { print "  timed out" }
 		$1 == "---" && $2 == "SKIP:" { skipped = 1 }
 		$1 == "---" && $2 == "PASS:" && $3 == name { passed = 1 }
 		END { exit !(passed && !skipped) }

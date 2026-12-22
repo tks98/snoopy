@@ -82,6 +82,34 @@ func TestPrivatePcap(t *testing.T) {
 	}
 }
 
+// Run with sudo, the outputs belong to who ran it, who else couldn't read them.
+func TestOutputsBelongToSudoUser(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	t.Setenv("SUDO_UID", "1234")
+	t.Setenv("SUDO_GID", "1235")
+	dir := t.TempDir()
+	pcap, har := filepath.Join(dir, "out.pcap"), filepath.Join(dir, "out.har")
+	f, err := privatePcap(pcap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := output.NewHAR(nil, "test", output.Options{}).WriteFile(har); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{pcap, har} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st := info.Sys().(*syscall.Stat_t); st.Uid != 1234 || st.Gid != 1235 || info.Mode().Perm() != 0600 {
+			t.Errorf("%s: owner %d:%d, mode %v", filepath.Base(path), st.Uid, st.Gid, info.Mode())
+		}
+	}
+}
+
 func TestRequestCountPipelined(t *testing.T) {
 	var b bytes.Buffer
 	r := output.NewRequests(&b, output.Options{})

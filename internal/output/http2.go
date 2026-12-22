@@ -169,10 +169,15 @@ type http2Conn struct {
 	// made WebSocket, until they end.
 	wsOffers map[uint32]bool
 	ws       map[uint32]*http2WS
-	schemas  *ProtoSchemas
-	late     bool // started before snoopy: no preface, no headers
-	noted    bool // the note saying so was returned
-	lastUsed uint64
+	// wsAnswers are the 2xx responses on streams without such a request so
+	// far, until they end: it may still come. Calls come in the order they
+	// returned, and the write of a request can return after its response was
+	// read.
+	wsAnswers map[uint32]*wsConn
+	schemas   *ProtoSchemas
+	late      bool // started before snoopy: no preface, no headers
+	noted     bool // the note saying so was returned
+	lastUsed  uint64
 }
 
 // http2Dir is one direction of a connection, as a byte stream of frames.
@@ -354,7 +359,8 @@ func (c *http2Conns) start(key http2Key, late bool) *http2Conn {
 		delete(c.conns, oldest)
 	}
 	conn := &http2Conn{late: late, paths: map[uint32]string{}, wsOffers: map[uint32]bool{}, ws: map[uint32]*http2WS{},
-		schemas: c.schemas}
+		wsAnswers: map[uint32]*wsConn{},
+		schemas:   c.schemas}
 	for i := range conn.dirs {
 		d := &conn.dirs[i]
 		d.conn, d.dir = conn, tracer.Direction(i)
@@ -525,6 +531,7 @@ func (d *http2Dir) add(data []byte, missing int, why string, pool *bodyPool) ([]
 			delete(d.sse, stream)
 			delete(d.conn.ws, stream)
 			delete(d.conn.wsOffers, stream)
+			delete(d.conn.wsAnswers, stream)
 		}
 		frames = append(frames, f)
 	}
@@ -590,6 +597,7 @@ func (d *http2Dir) wsLost(frames *[]http2Frame, n int, why string) {
 // wsEnd notes that this direction of a stream ended, and forgets the
 // stream's WebSocket once both have.
 func (d *http2Dir) wsEnd(stream uint32) {
+	delete(d.conn.wsAnswers, stream)
 	if ws := d.conn.ws[stream]; ws != nil {
 		ws.ended[d.dir] = true
 		if ws.ended[opposite(d.dir)] {
@@ -603,6 +611,11 @@ func (d *http2Dir) wsEnd(stream uint32) {
 func (d *http2Dir) wsHeaders(stream uint32, fields []hpack.HeaderField) {
 	c := d.conn
 	if wsConnect(fields) {
+		if ws := c.wsAnswers[stream]; ws != nil {
+			delete(c.wsAnswers, stream)
+			c.webSocket(stream, ws)
+			return
+		}
 		if len(c.wsOffers) >= maxBodyInfos {
 			clear(c.wsOffers)
 		}
@@ -610,16 +623,30 @@ func (d *http2Dir) wsHeaders(stream uint32, fields []hpack.HeaderField) {
 		return
 	}
 	status, ok := headerField(fields, ":status")
-	if !ok || !c.wsOffers[stream] || strings.HasPrefix(status, "1") {
+	if !ok || strings.HasPrefix(status, "1") {
+		return
+	}
+	if !c.wsOffers[stream] {
+		if ws := wsAccept(fields, d.dir); ws != nil && !d.blockEndStream {
+			if len(c.wsAnswers) >= maxBodyInfos {
+				clear(c.wsAnswers)
+			}
+			c.wsAnswers[stream] = ws
+		}
 		return
 	}
 	delete(c.wsOffers, stream)
 	if ws := wsAccept(fields, d.dir); ws != nil {
-		if len(c.ws) >= maxBodyInfos {
-			clear(c.ws)
-		}
-		c.ws[stream] = &http2WS{c: ws}
+		c.webSocket(stream, ws)
 	}
+}
+
+// webSocket follows a stream as a WebSocket from here on.
+func (c *http2Conn) webSocket(stream uint32, ws *wsConn) {
+	if len(c.ws) >= maxBodyInfos {
+		clear(c.ws)
+	}
+	c.ws[stream] = &http2WS{c: ws}
 }
 
 // info returns what's known about a stream's body, starting to follow it if
@@ -722,6 +749,7 @@ func (d *http2Dir) headerBlock(f *http2Frame, typ, flags byte, p []byte, pool *b
 	f.push = d.blockStream == 0
 	if stream := d.blockStream; stream != 0 {
 		if d.blockEndStream {
+			delete(d.conn.wsAnswers, stream)
 			delete(d.infos, stream)
 			delete(d.grpc, stream) // trailers, or a call without messages
 		} else if typ := contentType(fields); typ != "" {

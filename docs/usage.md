@@ -431,11 +431,13 @@ sudo snoopy --quiet --pcap - | tcpdump -r - -nn -A 'port 443'
 QUIC (HTTP/3) packets aren't written to the pcap. When snoopy sees both
 ends of a connection it writes only one copy. A different TLS handle at
 the same local endpoint starts a new stream. Since snoopy does not see
-TCP closes, it reports how many such restarts it inferred.
+TCP closes, it reports how many such restarts it inferred. A connection
+through an HTTPS proxy runs inside the one to the proxy: it's a new stream
+too, and the outer one's ciphertext is left out from then on.
 
 For both pcap and HAR, choose a separate regular file for each output.
 Snoopy replaces existing files with private files (mode `0600`, subject
-to the umask). It refuses directories, symlinks and devices. Use `-` to
+to the umask), which belong to the user who ran `sudo`. It refuses directories, symlinks and devices. Use `-` to
 stream to stdout. A write or final flush failure makes snoopy exit with
 an error.
 

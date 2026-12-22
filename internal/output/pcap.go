@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"io"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/tks98/snoopy/v2/internal/tracer"
@@ -19,7 +20,9 @@ import (
 // traced process is 127.0.0.1 and its peer 127.0.0.2:443. Each new connection
 // starts with a synthetic three-way handshake. Bytes that were not captured
 // (see --max-size) still advance the sequence numbers, so Wireshark shows
-// them as missing. If both ends of a connection are traced, only the first
+// them as missing. A TLS connection inside another one (through an HTTPS
+// proxy, say) follows it as a new stream with the same addresses, and the
+// outer one's ciphertext from then on is left out. If both ends of a connection are traced, only the first
 // one seen is written, as the other sees the same bytes.
 type Pcap struct {
 	w        *bufio.Writer
@@ -47,7 +50,14 @@ type owner struct {
 }
 
 type tcpStream struct {
-	owner               owner
+	owner owner
+	// outer are the TLS connections this one runs inside of, over the same
+	// socket, as through an HTTPS proxy: what they carry is its ciphertext.
+	outer []owner
+	// previous had these addresses before owner.
+	previous owner
+	// carriesTLS is set once the plaintext was itself TLS records.
+	carriesTLS          bool
 	local, remote       netip.AddrPort
 	localSeq, remoteSeq uint32
 	lastSeen            time.Time
@@ -92,12 +102,28 @@ func (p *Pcap) Print(ev *tracer.Event) error {
 		}
 	}
 	s := p.streams[key]
-	if s != nil && s.owner != (owner{ev.PID, connOf(ev)}) {
+	from := owner{ev.PID, connOf(ev)}
+	var outer []owner
+	var previous owner
+	if s != nil && s.owner != from {
 		if ev.Local != s.local {
 			return nil // the other end of the same connection
 		}
-		// A later connection reused these addresses on the same side.
-		p.reuses++
+		if slices.Contains(s.outer, from) {
+			return nil
+		}
+		if from == s.previous && isTLSRecord(ev.Data) {
+			// It wasn't replaced, but carries the current one.
+			s.outer = append(s.outer, from)
+			return nil
+		}
+		if s.carriesTLS {
+			outer = append(s.outer, s.owner)
+		} else {
+			// A later connection reused these addresses on the same side.
+			p.reuses++
+		}
+		previous = s.owner
 		p.packet(ev.Time, s.local, s.remote, s.localSeq, s.remoteSeq, tcpFIN|tcpACK, nil)
 		delete(p.streams, key)
 		s = nil
@@ -107,10 +133,12 @@ func (p *Pcap) Print(ev *tracer.Event) error {
 			p.evictOldest(ev.Time)
 		}
 		s = p.newStream(ev)
+		s.outer, s.previous = outer, previous
 		p.streams[key] = s
 		p.handshake(s, ev.Time)
 	}
 	s.lastSeen = ev.Time
+	s.carriesTLS = s.carriesTLS || isTLSRecord(ev.Data)
 
 	src, dst := s.local, s.remote
 	seq, ack := &s.localSeq, &s.remoteSeq
@@ -126,6 +154,16 @@ func (p *Pcap) Print(ev *tracer.Event) error {
 	}
 	*seq = start + ev.Size
 	return p.w.Flush()
+}
+
+// isTLSRecord reports whether b starts with a TLS record's header.
+func isTLSRecord(b []byte) bool {
+	const maxRecord = 1<<14 + 2048 // TLS 1.2's limit; 1.3's is lower
+	if len(b) < 5 || b[0] < 20 || b[0] > 23 || b[1] != 3 || b[2] > 4 {
+		return false
+	}
+	n := binary.BigEndian.Uint16(b[3:])
+	return n > 0 && n <= maxRecord
 }
 
 // EndpointReuses counts inferred restarts. The trace does not include

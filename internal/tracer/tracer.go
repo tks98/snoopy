@@ -104,6 +104,7 @@ type Tracer struct {
 	reader     *ringbuf.Reader
 	clock      func(monoNs uint64) time.Time
 	haveBTF    bool
+	matched    map[uint32]processMatch // by PID; used by Run only
 	// tracedFull is set once traced_tgids was found full, which is said once.
 	tracedFull atomic.Bool
 	closing    sync.WaitGroup // closeLater's
@@ -392,27 +393,56 @@ func (t *Tracer) ResolvesAddresses() bool {
 	return t.haveBTF
 }
 
-// matchProcess resolves the process name when only a thread name is
-// available. A PID may have been reused or exec'd since the last event.
-// Never carry a successful match across events on the strength of a PID.
+// processMatch is what /proc last said of a process.
+type processMatch struct {
+	name    string
+	matches bool // Options.Comm, if that's longer than the kernel's names
+	at      time.Time
+}
+
+// maxMatchAge is how long after /proc last told of a process its events are
+// still taken for its own once it has exited: long enough for those that were
+// in flight, too short for its PID to have come round again.
+const maxMatchAge = 30 * time.Second
+
+// matchProcess reports whether an event's process is one Options.Comm asks
+// for, where the BPF program couldn't tell: without BTF, it only knows the
+// thread's name, for which matchProcess sets the process's; and a name longer
+// than the kernel's it only compared on their first 15 bytes.
+//
+// A PID may have been reused, or the process may have called exec, since the
+// last event, so /proc is asked for each. What it said before only counts
+// for a process that's gone, and only for maxMatchAge.
 func (t *Tracer) matchProcess(ev *Event, readFile func(string) ([]byte, error), matches func(int, string) bool) bool {
 	comm := t.opts.Comm
-	if !t.haveBTF {
+	long := len(comm) > maxCommLen && !t.perProcess
+	// The main thread's name is the process's.
+	named := t.haveBTF || ev.TID != 0 && ev.TID == ev.PID
+	if !named || long {
 		data, err := readFile(fmt.Sprintf("/proc/%d/comm", ev.PID))
+		last, seen := t.matched[ev.PID]
 		if err == nil {
-			ev.Comm = strings.TrimSuffix(string(data), "\n")
-		} else if comm != "" && !t.perProcess {
-			return false // the calling thread's name alone cannot establish a match
+			last = processMatch{name: strings.TrimSuffix(string(data), "\n"), at: ev.Time}
+			if long {
+				last.matches = matches(int(ev.PID), comm)
+			}
+			if t.matched == nil || len(t.matched) >= 4096 {
+				t.matched = map[uint32]processMatch{}
+			}
+			t.matched[ev.PID] = last
+		} else if seen && ev.Time.Sub(last.at) > maxMatchAge {
+			last, seen = processMatch{}, false
+		}
+		if !named && (err == nil || seen) {
+			ev.Comm = last.name
+		}
+		if long {
+			return last.matches
 		}
 	}
-	switch {
-	case comm == "" || t.perProcess:
-		return true
-	case len(comm) > maxCommLen:
-		return matches(int(ev.PID), comm)
-	default:
-		return t.haveBTF || strings.HasPrefix(ev.Comm, comm)
-	}
+	// Failing all that, the thread's name has to do: most threads keep the
+	// one they got from the process.
+	return comm == "" || t.perProcess || t.haveBTF || strings.HasPrefix(ev.Comm, comm)
 }
 
 func permissionHint(err error) error {

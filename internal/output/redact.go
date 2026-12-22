@@ -452,6 +452,7 @@ func (dc decoded) redact(r *redactStreams, conn harConnKey, dir tracer.Direction
 		if s.msg != nil {
 			r.reset(key(partRaw, 0))
 			r.reset(key(partDecoded, 0))
+			r.text(key(partRaw, 0), s.begun)
 		}
 		s.msg = redactMessage(s.msg)
 		s.raw = r.text(key(partRaw, 0), s.raw)
