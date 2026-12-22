@@ -38,6 +38,9 @@ func resolvePods(ctx context.Context, cs kubernetes.Interface, ns, target, selec
 		if err != nil {
 			return nil, "", err
 		}
+		if pod.Labels[managedByLabel] == managedBy {
+			return nil, "", fmt.Errorf("pod %s is a kubectl snoopy debug pod", target)
+		}
 		if pod.Spec.NodeName == "" || pod.Status.Phase != corev1.PodRunning {
 			return nil, "", fmt.Errorf("pod %s isn't running (it's %s)", target, strings.ToLower(string(pod.Status.Phase)))
 		}
@@ -63,6 +66,9 @@ func resolvePods(ctx context.Context, cs kubernetes.Interface, ns, target, selec
 	}
 	notRunning := 0
 	for _, p := range list.Items {
+		if p.Labels[managedByLabel] == managedBy {
+			continue
+		}
 		if p.Spec.NodeName != "" && p.Status.Phase == corev1.PodRunning && p.DeletionTimestamp == nil {
 			pods = append(pods, p)
 		} else {

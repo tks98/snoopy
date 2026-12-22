@@ -57,4 +57,7 @@ pack() { # jar dir [manifest]
 rm -f out/snoopy-agent.jar out/snoopy-hooks.jar
 pack out/snoopy-agent.jar out/agent out/manifest.txt
 pack out/snoopy-hooks.jar out/hooks
+# Check session cleanup against the packaged hooks, without attaching to a JVM.
+javac --release 17 -d out/classes -cp out/snoopy-hooks.jar agent/test/snoopy/hooks/SessionTest.java
+java -cp out/snoopy-hooks.jar:out/classes snoopy.hooks.SessionTest
 echo "built java/out/snoopy-agent.jar and java/out/snoopy-hooks.jar"

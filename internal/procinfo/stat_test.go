@@ -17,3 +17,17 @@ func TestParseStat(t *testing.T) {
 		}
 	}
 }
+
+func TestExited(t *testing.T) {
+	for _, tc := range []struct {
+		state   byte
+		threads int
+		exited  bool
+	}{
+		{'Z', 1, true}, {'Z', 2, false}, {'S', 1, false}, {'X', 1, true}, {'R', 0, true},
+	} {
+		if got := (Stat{State: tc.state, Threads: tc.threads}).Exited(); got != tc.exited {
+			t.Errorf("state %c with %d threads: exited = %v", tc.state, tc.threads, got)
+		}
+	}
+}

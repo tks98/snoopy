@@ -243,6 +243,7 @@ func TestWatcherOpenSSLQUIC(t *testing.T) {
 		if got := quicPaths(w.Process(8)); !slices.Equal(got, []string{curlCrypto}) {
 			t.Errorf("perProcess %v: curl got %q", perProcess, got)
 		}
+		w.IsAttached = func(_, _ uint64, lib Library) bool { return lib == OpenSSLQUIC }
 		again := quicPaths(w.Process(8))
 		if perProcess != (len(again) == 1) {
 			t.Errorf("perProcess %v: curl again got %q", perProcess, again)

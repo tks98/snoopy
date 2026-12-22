@@ -27,6 +27,7 @@ type Requests struct {
 	har      *HAR
 	err      error
 	shown    int
+	limit    int
 	filtered int
 
 	dim, title, ok, bad, warn func(a ...any) string
@@ -55,6 +56,12 @@ func (r *Requests) Print(ev *tracer.Event) error {
 	return err
 }
 
+// SetLimit bounds completed exchanges, including when a single call
+// finishes several responses. Zero allows any number.
+func (r *Requests) SetLimit(n int) { r.limit = n }
+
+func (r *Requests) full() bool { return r.limit > 0 && r.shown >= r.limit }
+
 // Shown returns how many exchanges were printed.
 func (r *Requests) Shown() int { return r.shown }
 
@@ -63,6 +70,9 @@ func (r *Requests) FilteredRequests() int { return r.filtered }
 
 // print is HAR's done: it prints an exchange whose response ended.
 func (r *Requests) print(e *harEntry) {
+	if r.full() {
+		return
+	}
 	if !r.matches(e) {
 		r.filtered++
 		return
@@ -81,7 +91,7 @@ const streamingAfter = time.Second
 // another response once it's still going streamingAfter after them. Its
 // line when it ends is printed as well.
 func (r *Requests) progress(e *harEntry, now time.Time) {
-	if e.announced || !e.resp.seen || e.resp.status < 200 {
+	if r.full() || e.announced || !e.resp.seen || e.resp.status < 200 {
 		return
 	}
 	if !isEventStream(headerValue(e.resp.headers, "content-type")) && now.Sub(e.respAt) < streamingAfter {

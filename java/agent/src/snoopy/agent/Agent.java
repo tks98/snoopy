@@ -45,8 +45,7 @@ public final class Agent {
     static boolean installed;
 
     // Options: nonce=N (the session's, unsigned), max=N (bytes captured per
-    // call), or disable, which stops capturing (the instrumentation stays,
-    // doing nothing, until the JVM exits).
+    // call), or disable,nonce=N, which stops only the named session.
     static synchronized void start(String args, Instrumentation inst) throws Exception {
         long nonce = 0;
         int max = 16384;
@@ -63,7 +62,7 @@ public final class Agent {
         // to call it.
         Class<?> hooks = Class.forName("snoopy.hooks.Hooks", true, null);
         if (disable) {
-            hooks.getMethod("disable").invoke(null);
+            hooks.getMethod("disable", long.class).invoke(null, nonce);
             return;
         }
         if (!installed) {

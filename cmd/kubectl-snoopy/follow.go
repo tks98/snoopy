@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -26,7 +28,9 @@ type runner struct {
 	ns, debugNS       string
 	image, name, what string
 	args              []string
-	multi             bool // several streams, merged
+	following         bool
+	cancel            context.CancelFunc // cancel the watch and sibling sessions on failure
+	multi             bool               // several streams, merged
 	out, errOut       *merger
 	wg                sync.WaitGroup
 	mu                sync.Mutex
@@ -46,6 +50,9 @@ type runner struct {
 func (r *runner) track(s *session, tgts []target) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.stopping {
+		return false
+	}
 	r.sessions = append(r.sessions, s)
 	for _, t := range tgts {
 		pod, _, _ := strings.Cut(t.name, "/")
@@ -53,7 +60,31 @@ func (r *runner) track(s *session, tgts []target) bool {
 		r.owner[t.id] = s
 		r.podOf[t.id] = pod
 	}
-	return !r.stopping
+	return true
+}
+
+// retire releases a session's claims without touching a newer owner.
+func (r *runner) retire(s *session) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id := range s.ids {
+		if r.owner[id] == s {
+			delete(r.owner, id)
+			delete(r.podOf, id)
+		}
+	}
+	r.sessions = slices.DeleteFunc(r.sessions, func(other *session) bool { return other == s })
+}
+
+// A failed exec leaves no session watching the original containers. Stop
+// the run rather than waiting forever or silently restarting it.
+func (r *runner) fail(err error) {
+	r.mu.Lock()
+	r.failed++
+	r.stopping = true
+	r.mu.Unlock()
+	r.o.logf("%v", err)
+	r.cancel()
 }
 
 // start creates a snoopy pod for the containers on a node, and runs snoopy
@@ -64,7 +95,7 @@ func (r *runner) start(ctx context.Context, n nodeTargets) error {
 	if err != nil {
 		return explainCreate(err, r.debugNS)
 	}
-	s := &session{o: r.o, node: n.node, ns: r.debugNS, name: created.Name, command: execCommand(n.targets, r.args), ids: map[string]bool{}}
+	s := &session{o: r.o, node: n.node, ns: r.debugNS, name: created.Name, uid: created.UID, command: execCommand(n.targets, r.args), ids: map[string]bool{}}
 	if !r.track(s, n.targets) {
 		// Stopped while it was being created.
 		s.remove(r.cs)
@@ -73,23 +104,22 @@ func (r *runner) start(ctx context.Context, n nodeTargets) error {
 	r.o.logf("starting snoopy on node %s, as pod %s/%s, for %s", n.node, r.debugNS, created.Name, plural(n.pods))
 
 	r.wg.Go(func() {
-		stdout, stderr := io.Writer(r.o.streams.Out), io.Writer(r.o.streams.ErrOut)
-		var flush []interface{ Flush() error }
+		defer r.retire(s)
+		type outputStream interface {
+			io.Writer
+			Flush() error
+		}
+		var stdout, stderr outputStream = r.out, r.errOut
 		if r.multi {
-			so := r.out.stream()
-			se := &prefixWriter{m: r.errOut, prefix: []byte("[" + n.node + "] ")}
-			stdout, stderr, flush = so, se, []interface{ Flush() error }{so, se}
+			stdout = r.out.stream()
+			stderr = &prefixWriter{m: r.errOut, prefix: []byte("[" + n.node + "] ")}
 		}
 		err := s.run(ctx, r.cfg, r.cs, stdout, stderr)
-		for _, f := range flush {
-			_ = f.Flush()
+		if err == nil && r.following && !s.stopped() && ctx.Err() == nil {
+			err = fmt.Errorf("node %s: snoopy ended while following containers", s.node)
 		}
-		if err != nil {
-			// Now, not when everything's done: following can go on for long.
-			r.o.logf("%v", err)
-			r.mu.Lock()
-			r.failed++
-			r.mu.Unlock()
+		if err := errors.Join(err, stdout.Flush(), stderr.Flush()); err != nil {
+			r.fail(err)
 		}
 		// Its container waits until deleted, snoopy or not.
 		s.remove(r.cs)
@@ -121,7 +151,7 @@ func (r *runner) follow(ctx context.Context, stop <-chan struct{}, opts metav1.L
 	// seen takes in a pod as it is now, or that it's gone.
 	seen := func(pod *corev1.Pod, gone bool) {
 		running := map[string]bool{}
-		if !gone && pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning {
+		if !gone && pod.Labels[managedByLabel] != managedBy && pod.DeletionTimestamp == nil && pod.Status.Phase == corev1.PodRunning {
 			if tgts, err := targets(pod, r.o.containers); err == nil {
 				for _, t := range tgts {
 					running[t.id] = true
@@ -211,7 +241,9 @@ func (r *runner) follow(ctx context.Context, stop <-chan struct{}, opts metav1.L
 				timer = nil
 				for node, n := range pending {
 					if err := r.startNew(ctx, *n); err != nil {
-						r.o.logf("can't trace new pods on node %s: %v", node, err)
+						w.Stop()
+						r.fail(fmt.Errorf("can't trace new pods on node %s: %w", node, err))
+						return
 					}
 					delete(pending, node)
 				}
@@ -281,7 +313,8 @@ func (r *runner) tracedPods() []string {
 func (r *runner) covers(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.owner[id] != nil
+	s := r.owner[id]
+	return s != nil && !s.stopped()
 }
 
 func (r *runner) startNew(ctx context.Context, n nodeTargets) error {
@@ -319,6 +352,7 @@ func (r *runner) gone(pod string, running map[string]bool) {
 		}
 		s := r.owner[id]
 		delete(r.podOf, id)
+		delete(r.owner, id)
 		if s == nil {
 			continue
 		}

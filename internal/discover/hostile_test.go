@@ -240,24 +240,23 @@ func TestFindLibraryLiteral(t *testing.T) {
 	}
 }
 
-// What a Watcher remembers is bounded, but never so that a file attached to
-// for every process is returned again.
+// Files with attachable targets must obey the same cache bound as misses.
 func TestWatcherBounded(t *testing.T) {
 	for _, perProcess := range []bool{false, true} {
 		w := newWatcher(t.TempDir(), perProcess)
 		attached := fileID{ino: 1}
-		w.remember(attached, []Target{{Path: "/lib/libssl.so.3", Library: OpenSSL}})
+		w.seen.put(attached, []Target{{Path: "/lib/libssl.so.3", Library: OpenSSL}})
 		for i := range 3 * maxSeen {
-			w.remember(fileID{ino: uint64(i + 2)}, nil)
+			w.seen.put(fileID{ino: uint64(i + 2)}, []Target{{Library: OpenSSL}, {Library: OpenSSLQUIC}})
 			w.knownRoot(fileID{ino: uint64(i + 2)})
 		}
 		if w.seen.len() > maxSeen || w.roots.len() > maxSeen {
 			t.Errorf("perProcess %v: %d files and %d roots remembered", perProcess, w.seen.len(), w.roots.len())
 		}
-		if _, ok := w.lookup(attached); ok == perProcess {
+		if _, ok := w.seen.get(attached); ok {
 			t.Errorf("perProcess %v: file attached to remembered: %v", perProcess, ok)
 		}
-		if _, ok := w.lookup(fileID{ino: 3*maxSeen + 1}); !ok {
+		if _, ok := w.seen.get(fileID{ino: 3*maxSeen + 1}); !ok {
 			t.Errorf("perProcess %v: most recent file forgotten", perProcess)
 		}
 	}

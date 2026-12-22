@@ -30,9 +30,20 @@ public final class Hooks {
     static final byte SOCKET = 0, ENGINE = 1;
     static final int AF_INET = 2, AF_INET6 = 10;
 
-    static volatile boolean enabled;
-    static volatile int maxCapture = 16384;
-    static long nonce;
+    // A thread returning a frame after disable must never put it into a
+    // later session's pool, or label old data with the later nonce.
+    static final class Session {
+        final long nonce;
+        final int maxCapture;
+        final AtomicReferenceArray<byte[]> frames = new AtomicReferenceArray<>(64);
+
+        Session(long nonce, int maxCapture) {
+            this.nonce = nonce;
+            this.maxCapture = maxCapture;
+        }
+    }
+
+    static volatile Session current;
     static FileOutputStream out;
     static final AtomicLong nextConn = new AtomicLong(1);
 
@@ -42,22 +53,23 @@ public final class Hooks {
             if (out == null) {
                 out = new FileOutputStream("/dev/null");
             }
-            nonce = sessionNonce;
-            maxCapture = max;
-            enabled = true;
+            Session session = new Session(sessionNonce, max);
+            current = session;
             // A frame with no payload says the transport is ready.
             byte[] f = new byte[HEADER];
-            header(f, null, WRITE, SOCKET, 0, 0, 0);
-            emit(null, f, HEADER);
+            header(session, f, null, WRITE, SOCKET, 0, 0, 0);
+            emit(session, null, f, HEADER);
             return true;
         } catch (Throwable t) {
-            enabled = false;
+            current = null;
             return false;
         }
     }
 
-    public static void disable() {
-        enabled = false;
+    public static synchronized void disable(long sessionNonce) {
+        if (current != null && current.nonce == sessionNonce) {
+            current = null;
+        }
     }
 
     // A connection: the agent's ID for it, what its frames' headers say of
@@ -128,28 +140,32 @@ public final class Hooks {
 
     // Frames are built in arrays kept here between calls, one per slot,
     // which threads (virtual ones too) take turns with.
-    static final AtomicReferenceArray<byte[]> frames = new AtomicReferenceArray<>(64);
-
-    static byte[] takeFrame(int size) {
+    static byte[] takeFrame(Session session, int size) {
+        AtomicReferenceArray<byte[]> frames = session.frames;
         int slot = (int) Thread.currentThread().getId() & (frames.length() - 1);
         byte[] f = frames.getAndSet(slot, null);
         return f != null && f.length >= size ? f : new byte[Math.max(size, HEADER + 2048)];
     }
 
-    static void giveFrame(byte[] f) {
+    static void giveFrame(Session session, byte[] f, int n) {
+        // Wipe even the nonce and any partially filled payload. The unused
+        // tail was zeroed when a previous, longer call returned this array.
+        Arrays.fill(f, 0, n, (byte) 0);
+        AtomicReferenceArray<byte[]> frames = session.frames;
         int slot = (int) Thread.currentThread().getId() & (frames.length() - 1);
-        if (f.length <= HEADER + maxCapture) {
+        if (current == session && f.length <= HEADER + session.maxCapture) {
             frames.compareAndSet(slot, null, f);
         }
     }
 
     // SSLSocketImpl$AppOutputStream.write(byte[], int, int), on return.
     public static void socketWrite(Object socket, byte[] b, int off, int len, long start) {
-        if (!enabled || len <= 0) {
+        Session session = current;
+        if (session == null || len <= 0) {
             return;
         }
         try {
-            socketFrame(socket, WRITE, b, off, len, start);
+            socketFrame(session, socket, WRITE, b, off, len, start);
         } catch (Throwable t) {
             // never into the application
         }
@@ -158,23 +174,24 @@ public final class Hooks {
     // SSLSocketImpl$AppInputStream.read(byte[], int, int), on return, with
     // what it returned.
     public static void socketRead(Object socket, byte[] b, int off, int n, long start) {
-        if (!enabled || n <= 0) {
+        Session session = current;
+        if (session == null || n <= 0) {
             return;
         }
         try {
-            socketFrame(socket, READ, b, off, n, start);
+            socketFrame(session, socket, READ, b, off, n, start);
         } catch (Throwable t) {
             // never into the application
         }
     }
 
-    static void socketFrame(Object socket, byte dir, byte[] b, int off, int len, long start) {
+    static void socketFrame(Session session, Object socket, byte dir, byte[] b, int off, int len, long start) {
         Conn c = conn(socket);
-        int cap = Math.min(len, maxCapture);
-        byte[] f = takeFrame(HEADER + cap);
-        header(f, c, dir, SOCKET, len, cap, System.nanoTime() - start);
+        int cap = Math.min(len, session.maxCapture);
+        byte[] f = takeFrame(session, HEADER + cap);
+        header(session, f, c, dir, SOCKET, len, cap, System.nanoTime() - start);
         System.arraycopy(b, off, f, HEADER, cap);
-        emit(c, f, HEADER + cap);
+        emit(session, c, f, HEADER + cap);
     }
 
     /**
@@ -183,7 +200,7 @@ public final class Hooks {
      * (unwrap's destinations).
      */
     public static int[] positions(ByteBuffer[] bufs, int off, int len) {
-        if (!enabled || bufs == null) {
+        if (current == null || bufs == null) {
             return null;
         }
         try {
@@ -200,11 +217,12 @@ public final class Hooks {
     // SSLEngineImpl.wrap(ByteBuffer[], int, int, ByteBuffer[], int, int), on
     // return: the sources' bytes it consumed.
     public static void engineWrap(Object engine, javax.net.ssl.SSLEngineResult r, ByteBuffer[] srcs, int off, int len, int[] pos, long start) {
-        if (!enabled || r == null || pos == null || r.bytesConsumed() <= 0) {
+        Session session = current;
+        if (session == null || r == null || pos == null || r.bytesConsumed() <= 0) {
             return;
         }
         try {
-            engineFrame(engine, WRITE, r.bytesConsumed(), srcs, off, len, pos, start);
+            engineFrame(session, engine, WRITE, r.bytesConsumed(), srcs, off, len, pos, start);
         } catch (Throwable t) {
             // never into the application
         }
@@ -213,11 +231,12 @@ public final class Hooks {
     // SSLEngineImpl.unwrap(ByteBuffer[], int, int, ByteBuffer[], int, int),
     // on return: the bytes it produced into the destinations.
     public static void engineUnwrap(Object engine, javax.net.ssl.SSLEngineResult r, ByteBuffer[] dsts, int off, int len, int[] pos, long start) {
-        if (!enabled || r == null || pos == null || r.bytesProduced() <= 0) {
+        Session session = current;
+        if (session == null || r == null || pos == null || r.bytesProduced() <= 0) {
             return;
         }
         try {
-            engineFrame(engine, READ, r.bytesProduced(), dsts, off, len, pos, start);
+            engineFrame(session, engine, READ, r.bytesProduced(), dsts, off, len, pos, start);
         } catch (Throwable t) {
             // never into the application
         }
@@ -225,10 +244,10 @@ public final class Hooks {
 
     // engineFrame gathers n bytes from bufs, from the positions they had at
     // entry, into a frame, without moving them.
-    static void engineFrame(Object engine, byte dir, int n, ByteBuffer[] bufs, int off, int len, int[] pos, long start) {
+    static void engineFrame(Session session, Object engine, byte dir, int n, ByteBuffer[] bufs, int off, int len, int[] pos, long start) {
         Conn c = conn(engine);
-        int cap = Math.min(n, maxCapture);
-        byte[] f = takeFrame(HEADER + cap);
+        int cap = Math.min(n, session.maxCapture);
+        byte[] f = takeFrame(session, HEADER + cap);
         int got = 0;
         for (int i = 0; i < len && got < cap; i++) {
             ByteBuffer d = bufs[off + i].duplicate();
@@ -242,14 +261,14 @@ public final class Hooks {
             d.get(f, HEADER + got, k);
             got += k;
         }
-        header(f, c, dir, ENGINE, n, got, System.nanoTime() - start);
-        emit(c, f, HEADER + got);
+        header(session, f, c, dir, ENGINE, n, got, System.nanoTime() - start);
+        emit(session, c, f, HEADER + got);
     }
 
     // header fills in a frame's header, struct java_frame.
-    static void header(byte[] f, Conn c, byte dir, byte kind, int size, int captured, long latency) {
+    static void header(Session session, byte[] f, Conn c, byte dir, byte kind, int size, int captured, long latency) {
         ByteBuffer h = ByteBuffer.wrap(f, 0, HEADER).order(ByteOrder.LITTLE_ENDIAN);
-        h.putLong(MAGIC).putLong(nonce).putLong(c == null ? 0 : c.id).putLong(0); // seq: set in emit
+        h.putLong(MAGIC).putLong(session.nonce).putLong(c == null ? 0 : c.id).putLong(0); // seq: set in emit
         h.put(dir).put(kind).putShort(c == null ? 0 : c.family);
         h.putInt(size).putInt(captured);
         h.putShort(c == null ? 0 : c.lport).putShort(c == null ? 0 : c.rport);
@@ -264,10 +283,13 @@ public final class Hooks {
     // frames are written one at a time, in order, numbered from 0; /dev/null
     // writes are atomic, so different connections' go at once. One that
     // can't be written is lost.
-    static void emit(Conn c, byte[] f, int n) {
+    static void emit(Session session, Conn c, byte[] f, int n) {
         Object lock = c == null ? Hooks.class : c;
         try {
             synchronized (lock) {
+                if (current != session) {
+                    return;
+                }
                 if (c != null) {
                     ByteBuffer.wrap(f, 24, 8).order(ByteOrder.LITTLE_ENDIAN).putLong(c.seq++);
                 }
@@ -276,7 +298,7 @@ public final class Hooks {
         } catch (Throwable t) {
             // never into the application
         } finally {
-            giveFrame(f);
+            giveFrame(session, f, n);
         }
     }
 }

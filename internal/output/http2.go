@@ -23,7 +23,8 @@ type http2Frame struct {
 	// DATA frame's payload, which may come in later events than its header,
 	// or the frame completing a header block whose HEADERS had END_STREAM.
 	EndsStream bool
-	Data       []byte // DATA payload in this event (padding included)
+	Data       []byte // DATA body bytes in this event, without padding
+	push       bool   // headers of a PUSH_PROMISE, possibly on a CONTINUATION
 	// Headers is the decoded header block, on the HEADERS, PUSH_PROMISE or
 	// CONTINUATION frame that completes it.
 	Headers []hpack.HeaderField
@@ -180,6 +181,8 @@ type http2Dir struct {
 	synced   bool           // the framing is followed
 	buf      []byte         // unparsed bytes, starting at a frame header
 	dataLeft int            // payload bytes still to come of the current DATA frame
+	skipLeft int            // bytes left of an unknown extension frame
+	skipped  bool           // this call contained bytes of an extension frame
 	data     dataFrame
 	block    []byte              // header block being assembled
 	fields   []hpack.HeaderField // the block's fields as they're decoded
@@ -222,10 +225,16 @@ type dataFrame struct {
 // captured, and returns how many of them were body bytes. A padded frame
 // whose padding length wasn't captured is taken to have none.
 func (f *dataFrame) bodyLost(n int) int {
+	if n == 0 {
+		return 0 // the padding length may still be in the next call
+	}
 	start := f.off
 	f.off += n
-	if f.pad <= 0 {
+	if f.pad < 0 {
 		f.pad = 0
+		return n - 1 // the missing padding length isn't body data
+	}
+	if f.pad == 0 {
 		return n
 	}
 	lo, hi := max(start, 1), min(f.off, f.length-f.pad)
@@ -310,7 +319,7 @@ func (c *http2Conns) process(ev *tracer.Event) (frames []http2Frame, ok bool, no
 		if conn.late {
 			// Not HTTP/2 after all, or bytes went missing. Without headers
 			// to decode, the frames can be picked up again.
-			d.synced, d.dataLeft = false, 0
+			d.synced, d.dataLeft, d.skipLeft = false, 0, 0
 			return nil, false, ""
 		}
 		d.broken = true
@@ -399,8 +408,22 @@ func (d *http2Dir) trimBodies() {
 // connection; anywhere else, the framing or the header table is lost.
 func (d *http2Dir) add(data []byte, missing int, why string, pool *bodyPool) ([]http2Frame, error) {
 	var frames []http2Frame
+	d.skipped = false
 	d.buf = append(d.buf, data...)
 	for {
+		if d.skipLeft > 0 {
+			d.skipped = true
+			n := min(len(d.buf), d.skipLeft)
+			d.buf, d.skipLeft = d.buf[n:], d.skipLeft-n
+			if d.skipLeft > 0 {
+				if missing > d.skipLeft {
+					return frames, fmt.Errorf("bytes after an extension frame weren't captured (%s)", why)
+				}
+				d.skipLeft -= missing
+				return frames, nil
+			}
+			continue
+		}
 		if d.dataLeft > 0 {
 			n := min(d.dataLeft, len(d.buf))
 			if n > 0 {
@@ -413,10 +436,11 @@ func (d *http2Dir) add(data []byte, missing int, why string, pool *bodyPool) ([]
 				if missing > d.dataLeft {
 					return frames, fmt.Errorf("bytes after a DATA frame weren't captured (%s)", why)
 				}
-				if missing > 0 {
+				lost := d.data.bodyLost(missing)
+				if lost > 0 {
 					d.sse[d.data.stream].lose()
 				}
-				if dec := d.bodies[d.data.stream]; dec != nil && missing > 0 {
+				if dec := d.bodies[d.data.stream]; dec != nil && lost > 0 {
 					dec.fail(fmt.Errorf("bytes of the body weren't captured (%s)", why))
 					if p := decodeBody(dec, nil, false); p.Err != "" {
 						if n := len(frames); n > 0 && frames[n-1].Stream == d.data.stream {
@@ -427,9 +451,9 @@ func (d *http2Dir) add(data []byte, missing int, why string, pool *bodyPool) ([]
 					}
 				}
 				d.dataLeft -= missing
-				d.wsLost(&frames, d.data.bodyLost(missing), why)
+				d.wsLost(&frames, lost, why)
 				if info := d.infos[d.data.stream]; info != nil {
-					info.seen += int64(missing)
+					info.seen += int64(lost)
 				}
 				if d.dataLeft == 0 && d.data.endStream {
 					delete(d.bodies, d.data.stream)
@@ -455,6 +479,12 @@ func (d *http2Dir) add(data []byte, missing int, why string, pool *bodyPool) ([]
 		length := int(d.buf[0])<<16 | int(d.buf[1])<<8 | int(d.buf[2])
 		typ, flags := d.buf[3], d.buf[4]
 		stream := binary.BigEndian.Uint32(d.buf[5:9])
+		// Once aligned, unknown extension frames are length-delimited
+		// too (RFC 9113 section 4.1). Skip them without buffering them.
+		if int(typ) >= len(http2FrameTypes) {
+			d.buf, d.skipLeft, d.skipped = d.buf[9:], length, true
+			continue
+		}
 		if !validHTTP2Frame(typ, flags, length, stream) {
 			return frames, fmt.Errorf("invalid frame header %x", d.buf[:9])
 		}
@@ -506,6 +536,7 @@ func (d *http2Dir) add(data []byte, missing int, why string, pool *bodyPool) ([]
 func (d *http2Dir) dataPiece(f *http2Frame) {
 	stream := d.data.stream
 	body := d.data.bodyBytes(f.Data)
+	f.Data = body
 	info := d.info(stream)
 	f.ContentType, f.Offset = info.contentType, info.seen
 	info.seen += int64(len(body))
@@ -686,6 +717,9 @@ func (d *http2Dir) headerBlock(f *http2Frame, typ, flags byte, p []byte, pool *b
 			f.Stream, maxHeaderList>>10)
 	}
 	f.Headers = fields
+	// A push updates HPACK too, but its request doesn't belong to the
+	// parent stream on which the promise and continuations arrived.
+	f.push = d.blockStream == 0
 	if stream := d.blockStream; stream != 0 {
 		if d.blockEndStream {
 			delete(d.infos, stream)

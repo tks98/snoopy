@@ -230,11 +230,10 @@ func (w *harWS) json(redact bool) (messages []harWSMessageJSON, events []harSSEE
 		messages = append(messages, jm)
 	}
 	for _, ev := range w.events {
-		data := ev.data
 		if redact {
-			data = string(redactText([]byte(data)))
+			ev.name, ev.id, ev.data = redactEventFields(ev.name, ev.id, ev.data)
 		}
-		events = append(events, harSSEEventJSON{Time: epochSeconds(ev.time), EventName: ev.name, EventID: ev.id, Data: data})
+		events = append(events, harSSEEventJSON{Time: epochSeconds(ev.time), EventName: ev.name, EventID: ev.id, Data: ev.data})
 	}
 	what := "messages"
 	if len(w.events) > 0 {

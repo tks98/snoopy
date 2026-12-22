@@ -168,12 +168,15 @@ func TestRedactSplit(t *testing.T) {
 	for _, body := range []string{
 		`{"user":"bob","password":"SPLITSECRET","n":1}`,
 		`user=bob&password=SPLITSECRET&next=%2F`,
+		`code=SPLITSECRET&next=%2F`,
+		`key=SPLITSECRET&next=%2F`,
+		`sig=SPLITSECRET`,
 		`{"query":"q","variables":"{\"token\":\"SPLITSECRET\"}"}`,
 		`{"pin": 9876, "x": "Bearer SPLITSECRET", "y": 1}`,
 	} {
 		head := "POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: " + itoa(len(body)) + "\r\n\r\n"
 		next := "GET /next HTTP/1.1\r\nHost: x\r\n\r\n"
-		for i := 1; i < len(body); i++ {
+		for i := 0; i <= len(body); i++ {
 			a := event(tracer.FuncSSLWrite, head+body[:i])
 			b := event(tracer.FuncSSLWrite, body[i:])
 			c := event(tracer.FuncSSLWrite, next)

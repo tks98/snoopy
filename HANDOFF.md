@@ -201,6 +201,16 @@ signature finding against real binaries (see
   traced from its first call. Uprobes aren't attached per process for the
   same reason. Without BTF, `main.go` adds new children from a `/proc` scan
   every second, and the exec watcher adds those that execute a program.
+  The original PID and start time identify the root throughout setup.
+  A zombie leader with live sibling threads still counts as alive. The
+  poller retries failed registrations even after the first map-full warning.
+  The no-BTF path reads the name anew for each event. Long name decisions
+  also expire after one event so PID reuse and exec cannot inherit them.
+- **Process discovery** caches up to 4,096 inspection results. The tracer
+  supplies `Watcher.IsAttached` from the live probe table so a failed or
+  retired attachment can be retried. Delayed rescans share one timer
+  and a heap of up to 4,096 PID generations. A sweep or shutdown reports
+  excess notices. A delayed scan requires a readable, unchanged start time.
 - **Counters** (`counters`, per CPU): records the ring buffer had no room
   for (`count_lost`: once per call, at the chunk that didn't fit, which
   ends it, and for a socket or packet-sent notice), and Firefox QUIC
@@ -252,7 +262,8 @@ signature finding against real binaries (see
   `/proc/<pid>/map_files/<range>` or `/proc/<pid>/exe`. This needs
   CAP_SYS_ADMIN.
 - **pcap:** streams are keyed by 4-tuple. If both ends are traced, only the
-  first endpoint seen is written. Synthetic ports are handed out sequentially,
+  first endpoint seen is written. A change of owner on the same side
+  starts a new synthetic handshake. Synthetic ports are handed out sequentially,
   and the least recently used of 16384 streams is evicted.
 - **HTTP/2** (`internal/output/http2.go`) is decoded per (pid, connection,
   direction) from the connection preface on, as a byte stream: frames can
@@ -574,7 +585,8 @@ signature finding against real binaries (see
   (`harEntry.announced`, once). It goes by the events' times: there's no
   timer, so a response that goes quiet gets its line with its next bytes.
   Only the last lines count for `--count`, so `--count 1` waits for a
-  stream's end.
+  stream's end. `Requests` checks this limit at each completion and before
+  printing progress, including when a single read completes several streams.
 - **Server-sent events** (`output/sse.go`): a `text/event-stream` body's
   events are read by an `sseStream` per body, made at its headers like
   `grpcStream` (per `http1Dir`, per HTTP/2 stream in `http2Dir.sse`, per
@@ -610,10 +622,22 @@ signature finding against real binaries (see
   their imports as protoc does.
 - **`--grep`** matches after decoding and redaction (`decoded.matches`),
   and marks what it doesn't match `filteredOut`, as the HTTP filters do.
-- **HAR files** are written as they go: `WriteFile` writes a temporary
-  file renamed over the old one, every `harInterval` while the log
-  changes, less often if writing takes long. HAR's printer has a mutex for
-  that, since its writer runs in its own goroutine.
+- **HTTP filtering** pairs completed headers, including HTTP/1 headers
+  split across calls. It removes unrelated segments before grep or display
+  and drops the raw copy of a mixed call. After HTTP/2 synchronization,
+  unknown extensions are skipped by length. PUSH_PROMISE still updates
+  HPACK, and DATA padding is excluded from payload counts.
+- **HAR files** start with an empty private snapshot. `WriteFile` serializes
+  writers and copies mutable entry state under a separate lock. Encoding
+  and atomic replacement can proceed while events arrive. Only matching
+  exchanges consume entry slots. Final write and close errors reach the CLI.
+  Pcap destinations also use fresh private files.
+- **Kubernetes** resolves forwarded output flags before launching sessions.
+  Request summaries merge by line. Finite runs disable follow. Managed pods
+  are excluded at selection and during follow. A failed session cancels
+  its siblings, releases its own claims and reports an error. Cleanup of
+  session pods uses UID preconditions. The kind test uses a private kubeconfig
+  and records which cluster and namespaces it created.
 - **WebSocket messages and server-sent events in HAR**
   (`output/har_websocket.go`) follow Chrome's DevTools, whose import reads
   them: `_webSocketMessages` and `_resourceType` on the upgrade request's
@@ -632,6 +656,10 @@ signature finding against real binaries (see
   `WS` parts to `webSocket` instead of adding its DATA to a body, and
   `isWebSocket` goes by `tunnel`. `sseDone` only calls `done`, so events
   after a `[DONE]` are still listed.
+- **Java ownership** uses a nonblocking lock on the process directory
+  and a nonce on disable. Check the PID generation and `--comm` before
+  staging. HotSpot reads `_JAVA_OPTIONS` last. Each session has its own
+  frame pool and clears used bytes before returning a buffer.
 - **The Java agent is embedded** (`internal/javaagent/jars`), for `go
   install`: committed, built by `make jars` with the release's JDK, and
   checked by CI as the BPF objects are. `build.sh` dates the jars'

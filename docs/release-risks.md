@@ -274,6 +274,11 @@ thing it depends on ships.
 
 ### Java's JSSE (`--java`)
 
+The shutdown command includes the session nonce. Rebuild both jars
+together and restart a test JVM that already loaded old hooks before
+checking the new behavior. The CLI lock coordinates processes that see
+the same procfs inode. The jar build tests frame clearing and late returns.
+
 - **Depends on:** SunJSSE's internal classes keeping their shape:
   `sun.security.ssl.SSLSocketImpl$AppInputStream.read(byte[], int, int)`
   and `$AppOutputStream.write(byte[], int, int)` with the `this$0` field
@@ -292,6 +297,18 @@ thing it depends on ships.
 - **Guarded by:** `TestJSSE`, in CI for JDK 17, 21 and 25 on x86-64 and
   arm64, which checks bytes captured exactly once; and the kind e2e's Java
   pod. A new JDK release needs adding there.
+
+### What a successful check covers
+
+The browser and curl jobs require a nonempty fetch result and a named
+passing test. A skipped test fails the canary. The kernel check requires
+all five cases in both namespaces, a successful child exit, a completion
+marker and a successful QEMU exit. The shell regression tests simulate
+failure and timeout without fetching programs or booting kernels.
+
+A successful kernel check does not measure discovery under load. At
+runtime, a full rescan queue reports skipped notices. If a process exits
+or its start time cannot be read, its delayed scan is discarded.
 
 ### Committed BPF objects
 

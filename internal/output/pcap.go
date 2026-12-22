@@ -24,6 +24,7 @@ import (
 type Pcap struct {
 	w        *bufio.Writer
 	streams  map[streamKey]*tcpStream
+	reuses   int
 	ipID     uint16
 	nextPort uint16 // for connections without known addresses
 }
@@ -91,6 +92,16 @@ func (p *Pcap) Print(ev *tracer.Event) error {
 		}
 	}
 	s := p.streams[key]
+	if s != nil && s.owner != (owner{ev.PID, connOf(ev)}) {
+		if ev.Local != s.local {
+			return nil // the other end of the same connection
+		}
+		// A later connection reused these addresses on the same side.
+		p.reuses++
+		p.packet(ev.Time, s.local, s.remote, s.localSeq, s.remoteSeq, tcpFIN|tcpACK, nil)
+		delete(p.streams, key)
+		s = nil
+	}
 	if s == nil {
 		if len(p.streams) >= maxStreams {
 			p.evictOldest(ev.Time)
@@ -98,9 +109,6 @@ func (p *Pcap) Print(ev *tracer.Event) error {
 		s = p.newStream(ev)
 		p.streams[key] = s
 		p.handshake(s, ev.Time)
-	}
-	if s.owner != (owner{ev.PID, connOf(ev)}) {
-		return nil // the other end of a connection we already write
 	}
 	s.lastSeen = ev.Time
 
@@ -119,6 +127,10 @@ func (p *Pcap) Print(ev *tracer.Event) error {
 	*seq = start + ev.Size
 	return p.w.Flush()
 }
+
+// EndpointReuses counts inferred restarts. The trace does not include
+// TCP closes, so another handle at the same endpoint is ambiguous.
+func (p *Pcap) EndpointReuses() int { return p.reuses }
 
 // Close ends each stream with a FIN and flushes the file. It does not close
 // the underlying writer.

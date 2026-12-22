@@ -203,3 +203,26 @@ func TestRequestsGRPCStatus(t *testing.T) {
 		t.Errorf("got:\n%s", got)
 	}
 }
+
+// A single TLS read can finish two streams and start another streaming
+// response. Once the last allowed exchange completes, print nothing else.
+func TestRequestsLimitMultiplexed(t *testing.T) {
+	client, server := newHTTP2Writer(true), newHTTP2Writer(false)
+	for _, id := range []uint32{1, 3, 5} {
+		client.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, EndStream: true, EndHeaders: true,
+			BlockFragment: client.block(":method", "GET", ":scheme", "https", ":authority", "x", ":path", "/"+itoa(int(id)))})
+		server.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: id, EndStream: id != 5, EndHeaders: true,
+			BlockFragment: server.block(":status", "200", "content-type", "text/event-stream")})
+	}
+	var out bytes.Buffer
+	r := NewRequests(&out, Options{})
+	r.SetLimit(1)
+	for _, ev := range append(events(tracer.FuncSSLWrite, client.buf.Bytes(), 1<<20), events(tracer.FuncSSLRead, server.buf.Bytes(), 1<<20)...) {
+		if err := r.Print(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r.Shown() != 1 || strings.Count(out.String(), "\n") != 1 || !strings.Contains(out.String(), "https://x/1 ") {
+		t.Fatalf("expected only the first completion: %q", out.String())
+	}
+}

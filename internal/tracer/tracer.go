@@ -104,8 +104,6 @@ type Tracer struct {
 	reader     *ringbuf.Reader
 	clock      func(monoNs uint64) time.Time
 	haveBTF    bool
-	names      map[uint32]string // process names, when the kernel can't tell
-	longComm   map[uint32]bool   // whether a process matches a Comm longer than the kernel's names
 	// tracedFull is set once traced_tgids was found full, which is said once.
 	tracedFull atomic.Bool
 	closing    sync.WaitGroup // closeLater's
@@ -196,7 +194,7 @@ func New(opts Options) (*Tracer, error) {
 	}
 
 	// The kernel's names are cut at 15 bytes: a longer Comm is matched on
-	// those first, then on the file name in user space (commMatches).
+	// those first, then on the file name in user space (matchProcess).
 	var comm [16]byte
 	copy(comm[:maxCommLen], opts.Comm)
 	pidnsDev, pidnsIno := pidNamespace()
@@ -223,7 +221,7 @@ func New(opts Options) (*Tracer, error) {
 	}
 	spec.Maps["events"].MaxEntries = uint32(opts.RingBufferSize)
 
-	t := &Tracer{opts: opts, clock: monotonicClock(), haveBTF: btfErr == nil, names: map[uint32]string{}, longComm: map[uint32]bool{},
+	t := &Tracer{opts: opts, clock: monotonicClock(), haveBTF: btfErr == nil,
 		procs: map[int]*procLinks{}, files: map[procFile]*fileLinks{}}
 	t.perProcess = perProcess
 	// With uprobe_multi links, a file's probes are a few links rather than
@@ -275,15 +273,12 @@ func New(opts Options) (*Tracer, error) {
 
 // TracePID adds a process to those traced, with Options.PID set: a process
 // that it started, for example. The BPF program forgets it when it exits.
-// When too many are traced at once, it says so the first time only.
+// A failed insertion must remain retryable, even after the first warning.
 func (t *Tracer) TracePID(pid uint32) error {
 	err := t.objs.TracedTgids.Update(pid, uint8(1), ebpf.UpdateAny)
 	if errors.Is(err, unix.E2BIG) {
-		if t.tracedFull.Swap(true) {
-			return nil
-		}
-		return fmt.Errorf("trace pid %d: %d processes, the most there can be, are traced already; until some exit, new ones are traced only if they descend from one that is",
-			pid, t.objs.TracedTgids.MaxEntries())
+		return fmt.Errorf("trace pid %d: %d processes, the most there can be, are traced already; until some exit, new ones are traced only if they descend from one that is (%w)",
+			pid, t.objs.TracedTgids.MaxEntries(), err)
 	}
 	if err != nil {
 		return fmt.Errorf("trace pid %d: %w", pid, err)
@@ -295,6 +290,15 @@ func (t *Tracer) TracePID(pid uint32) error {
 	return nil
 }
 
+// RegistrationWarning suppresses repeated capacity warnings, never the
+// registration result callers use to decide whether to retry.
+func (t *Tracer) RegistrationWarning(err error) error {
+	if errors.Is(err, unix.E2BIG) && t.tracedFull.Swap(true) {
+		return nil
+	}
+	return err
+}
+
 // procGone reports whether a process has exited: it's gone from /proc, or
 // it's a zombie without threads left.
 func procGone(pid int) bool {
@@ -303,7 +307,7 @@ func procGone(pid int) bool {
 		return true
 	}
 	s, ok := procinfo.ParseStat(stat)
-	return !ok || s.Threads == 0 || s.State == 'Z' && s.Threads == 1 || s.State == 'X'
+	return !ok || s.Exited()
 }
 
 // RegisterJava makes the frames of snoopy's Java agent in process pid (as
@@ -388,48 +392,27 @@ func (t *Tracer) ResolvesAddresses() bool {
 	return t.haveBTF
 }
 
-// processName returns the name of a process from /proc, for kernels without
-// BTF, where the BPF program only sees the name of the calling thread.
-func (t *Tracer) processName(pid uint32, fallback string) string {
-	if name, ok := t.names[pid]; ok {
-		return name
-	}
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
-	if err != nil {
-		return fallback // the process may have exited; don't cache
-	}
-	if len(t.names) >= 4096 {
-		clear(t.names)
-	}
-	name := strings.TrimSuffix(string(data), "\n")
-	t.names[pid] = name
-	return name
-}
-
-// commMatches reports whether an event's process is one Options.Comm asks
-// for, where the BPF program couldn't tell: without BTF, it only knows the
-// thread's name; and a name longer than the kernel's it only compared on
-// their first 15 bytes. Per process, the processes were picked in user
-// space already.
-func (t *Tracer) commMatches(ev *Event) bool {
+// matchProcess resolves the process name when only a thread name is
+// available. A PID may have been reused or exec'd since the last event.
+// Never carry a successful match across events on the strength of a PID.
+func (t *Tracer) matchProcess(ev *Event, readFile func(string) ([]byte, error), matches func(int, string) bool) bool {
 	comm := t.opts.Comm
+	if !t.haveBTF {
+		data, err := readFile(fmt.Sprintf("/proc/%d/comm", ev.PID))
+		if err == nil {
+			ev.Comm = strings.TrimSuffix(string(data), "\n")
+		} else if comm != "" && !t.perProcess {
+			return false // the calling thread's name alone cannot establish a match
+		}
+	}
 	switch {
 	case comm == "" || t.perProcess:
 		return true
-	case len(comm) <= maxCommLen && t.haveBTF:
-		return true // the BPF program compared the whole name
-	case len(comm) <= maxCommLen:
-		return strings.HasPrefix(ev.Comm, comm)
+	case len(comm) > maxCommLen:
+		return matches(int(ev.PID), comm)
+	default:
+		return t.haveBTF || strings.HasPrefix(ev.Comm, comm)
 	}
-	match, ok := t.longComm[ev.PID]
-	if !ok {
-		match = discover.NameMatches(int(ev.PID), comm)
-		if len(t.longComm) >= 4096 {
-			clear(t.longComm)
-		}
-		t.longComm[ev.PID] = match
-	}
-	return match
 }
 
 func permissionHint(err error) error {
@@ -479,7 +462,7 @@ func (t *Tracer) Attach(target discover.Target, pid int) ([]string, error) {
 	if pid != 0 {
 		// Attached to even if it can't be added: a process descending from
 		// one traced still is.
-		traceErr = t.TracePID(uint32(pid))
+		traceErr = t.RegistrationWarning(t.TracePID(uint32(pid)))
 	}
 	// The file inspected, held onto: cilium/ebpf opens it again by path to
 	// read its symbols, and the kernel looks the path up for each probe, by
@@ -599,7 +582,7 @@ func procStart(pid int) (uint64, bool) {
 		return 0, false
 	}
 	s, ok := procinfo.ParseStat(stat)
-	return s.Start, ok && s.Complete
+	return s.Start, ok && s.Complete && !s.Exited()
 }
 
 // DetachExited closes the probes of processes that have exited.
@@ -1100,6 +1083,11 @@ const maxLibraryHold = 10 * time.Second
 // the watcher to finish.
 func (t *Tracer) WatchNewProcesses(w *discover.Watcher, accept, hold func(pid int) bool,
 	attached func(target discover.Target, funcs []string, err error)) (stop func(), err error) {
+	w.IsAttached = func(dev, ino uint64, lib discover.Library) bool {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return t.files[procFile{dev: dev, ino: ino, lib: lib}] != nil
+	}
 	l, err := link.AttachRawTracepoint(link.RawTracepointOptions{Name: "sched_process_exec", Program: t.objs.SchedProcessExec})
 	if err != nil {
 		return nil, fmt.Errorf("raw tracepoint sched_process_exec: %w", err)
@@ -1121,7 +1109,7 @@ func (t *Tracer) WatchNewProcesses(w *discover.Watcher, accept, hold func(pid in
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
-	pids := make(chan int)
+	rescans := newRescanQueue()
 	holds := make(chan heldProcess, 64)
 	held := make(chan heldProcess)
 	wg.Add(3)
@@ -1152,14 +1140,7 @@ func (t *Tracer) WatchNewProcesses(w *discover.Watcher, accept, hold func(pid in
 					default:
 					}
 				}
-				for _, d := range libraryRescanDelays {
-					time.AfterFunc(d, func() {
-						select {
-						case pids <- pid:
-						case <-ctx.Done():
-						}
-					})
-				}
+				rescans.schedule(pid, true)
 				continue
 			}
 			if hold != nil && hold(pid) && !w.Known(pid) {
@@ -1168,14 +1149,7 @@ func (t *Tracer) WatchNewProcesses(w *discover.Watcher, accept, hold func(pid in
 				default: // too many at once; they're looked at as usual
 				}
 			}
-			for _, d := range rescanDelays {
-				time.AfterFunc(d, func() {
-					select {
-					case pids <- pid:
-					case <-ctx.Done():
-					}
-				})
-			}
+			rescans.schedule(pid, false)
 		}
 	}()
 	go func() { // hold new processes, one at a time
@@ -1232,7 +1206,7 @@ func (t *Tracer) WatchNewProcesses(w *discover.Watcher, accept, hold func(pid in
 			if t.perProcess {
 				// Traced even before anything is attached for it, so that
 				// the libraries it loads later are told of.
-				if err := t.TracePID(uint32(pid)); err != nil {
+				if err := t.RegistrationWarning(t.TracePID(uint32(pid))); err != nil {
 					attached(discover.Target{}, nil, err)
 				}
 			}
@@ -1266,17 +1240,30 @@ func (t *Tracer) WatchNewProcesses(w *discover.Watcher, accept, hold func(pid in
 		}
 		sweep := time.NewTicker(5 * time.Second)
 		defer sweep.Stop()
+		timer := time.NewTimer(0)
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-sweep.C:
+				if err := rescans.warning(); err != nil {
+					attached(discover.Target{}, nil, err)
+				}
 				if t.perProcess {
 					t.DetachExited()
 				}
 				t.DetachUnused()
-			case pid := <-pids:
-				inspect(pid, false)
+			case <-rescans.changed:
+				// Recheck the earliest deadline.
+			case <-rescans.wait(timer):
+				if pid, start, ok := rescans.due(time.Now()); ok {
+					if current, alive := procStart(pid); alive && current == start {
+						inspect(pid, false)
+					} else {
+						rescans.forget(pid, start)
+					}
+				}
 			case p := <-held:
 				inspect(p.pid, !p.library)
 				close(p.done)
@@ -1286,6 +1273,9 @@ func (t *Tracer) WatchNewProcesses(w *discover.Watcher, accept, hold func(pid in
 	return func() {
 		cancel()
 		wg.Wait()
+		if err := rescans.warning(); err != nil {
+			attached(discover.Target{}, nil, err)
+		}
 		reader.Close()
 	}, nil
 }
@@ -1415,10 +1405,7 @@ func (t *Tracer) Run(ctx context.Context, handle func(*Event)) error {
 	var rec ringbuf.Record
 
 	release := func(ev *Event) {
-		if !t.haveBTF {
-			ev.Comm = t.processName(ev.PID, ev.Comm)
-		}
-		if !t.commMatches(ev) {
+		if !t.matchProcess(ev, os.ReadFile, discover.NameMatches) {
 			return
 		}
 		handle(ev)

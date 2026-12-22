@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,9 +14,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tks98/snoopy/v2/internal/discover"
 	"github.com/tks98/snoopy/v2/internal/javaagent"
 	"github.com/tks98/snoopy/v2/internal/procinfo"
 	"github.com/tks98/snoopy/v2/internal/tracer"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -45,9 +48,33 @@ type javaLoader struct {
 	resolver *procinfo.Resolver
 
 	mu       sync.Mutex
-	loaded   map[procKey]string    // the agent's path as each JVM sees it
+	loaded   map[procKey]javaSession
 	failing  map[procKey]time.Time // first failure of JVMs not loaded yet
 	reported map[procKey]bool
+}
+
+type javaSession struct {
+	jar   string // the agent's path as the JVM sees it
+	nonce uint64
+	lock  *os.File
+}
+
+// lockJVM keeps two snoopy runs from taking over the same agent. The
+// process directory lives as long as this PID generation. Closing the
+// descriptor (even on a crash) lets a later run take over a stale agent.
+func lockJVM(pid int) (*os.File, error) {
+	dir, err := os.Open(fmt.Sprintf("/proc/%d", pid))
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		dir.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, fmt.Errorf("another snoopy session already owns process %d", pid)
+		}
+		return nil, fmt.Errorf("lock process %d for the Java agent: %w", pid, err)
+	}
+	return dir, nil
 }
 
 // procKey is a process, told apart from a later one with its PID.
@@ -60,9 +87,15 @@ type procKey struct {
 // stops it: each agent is told to stop capturing (it can't be unloaded) and
 // its session goes. With --pid, a JVM that can't have the agent is an
 // error; with --container, a warning.
-func startJava(ctx context.Context, cfg config, t *tracer.Tracer) (stop func(), err error) {
-	// Whether the --pid process is a JVM is the first thing to know.
+func startJava(ctx context.Context, cfg config, t *tracer.Tracer, selected procKey) (stop func(), err error) {
+	// Validate an explicit selection before looking for the jars.
 	if cfg.pid != 0 {
+		if selected.pid != cfg.pid || !selected.alive() {
+			return nil, fmt.Errorf("--java: no process %d", cfg.pid)
+		}
+		if !javaNameMatches(cfg.comm, cfg.pid) {
+			return nil, fmt.Errorf("--java: process %d does not match --comm %q", cfg.pid, cfg.comm)
+		}
 		if err := isJVM(cfg.pid); err != nil {
 			return nil, err
 		}
@@ -72,9 +105,9 @@ func startJava(ctx context.Context, cfg config, t *tracer.Tracer) (stop func(), 
 		return nil, err
 	}
 	l := &javaLoader{cfg: cfg, t: t, jars: jars, resolver: procinfo.NewResolver("/proc"),
-		loaded: map[procKey]string{}, failing: map[procKey]time.Time{}, reported: map[procKey]bool{}}
+		loaded: map[procKey]javaSession{}, failing: map[procKey]time.Time{}, reported: map[procKey]bool{}}
 	if cfg.pid != 0 {
-		if err := l.load(ctx, cfg.pid); err != nil {
+		if err := l.load(ctx, selected); err != nil {
 			return nil, err
 		}
 		return l.stop, nil
@@ -104,6 +137,12 @@ func startJava(ctx context.Context, cfg config, t *tracer.Tracer) (stop func(), 
 	}, nil
 }
 
+// Java sessions bypass the normal probe selection. Check the same name
+// constraint before touching a JVM, even when the container matches.
+func javaNameMatches(comm string, pid int) bool {
+	return comm == "" || discover.NameMatches(pid, comm)
+}
+
 // scan loads the agent into the JVMs in the --container containers that
 // don't have it, and returns how many JVMs have it.
 func (l *javaLoader) scan(ctx context.Context) int {
@@ -125,10 +164,13 @@ func (l *javaLoader) scan(ctx context.Context) int {
 		if _, ok := l.cfg.containers.match(id); !ok || id == "" {
 			continue
 		}
+		if !javaNameMatches(l.cfg.comm, pid) {
+			continue
+		}
 		if ok, _ := javaagent.IsHotSpot(pid); !ok {
 			continue
 		}
-		if err := l.load(ctx, pid); err != nil && ctx.Err() == nil {
+		if err := l.load(ctx, key); err != nil && ctx.Err() == nil {
 			l.failed(key, err)
 		}
 	}
@@ -142,8 +184,9 @@ func (l *javaLoader) scan(ctx context.Context) int {
 func (l *javaLoader) forgetExited() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for key := range l.loaded {
+	for key, session := range l.loaded {
 		if !key.alive() {
+			session.lock.Close()
 			delete(l.loaded, key)
 		}
 	}
@@ -192,14 +235,26 @@ func isJVM(pid int) error {
 	return nil
 }
 
-// load loads the agent into the JVM pid, unless it isn't one, or ctx is
-// done first.
-func (l *javaLoader) load(ctx context.Context, pid int) error {
-	key, ok := processKey(pid)
-	if !ok {
-		return fmt.Errorf("--java: no process %d", pid)
+// load revalidates the selected process before staging anything. A reused
+// PID could belong to a different container by the time we get the lock.
+func (l *javaLoader) load(ctx context.Context, key procKey) error {
+	pid := key.pid
+	lock, err := lockJVM(pid)
+	if err != nil {
+		return fmt.Errorf("--java: %w", err)
+	}
+	defer func() {
+		if lock != nil {
+			lock.Close()
+		}
+	}()
+	if !key.alive() || !javaNameMatches(l.cfg.comm, pid) {
+		return fmt.Errorf("--java: process %d no longer matches the selection", pid)
 	}
 	if err := isJVM(pid); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	jar, err := javaagent.Stage(pid, l.jars)
@@ -234,7 +289,8 @@ func (l *javaLoader) load(ctx context.Context, pid int) error {
 		logf("warning: --java: the agent was loaded into process %d, but nothing it captures is seen; its stderr may say why", pid)
 	}
 	l.mu.Lock()
-	l.loaded[key] = jar
+	l.loaded[key] = javaSession{jar: jar, nonce: nonce, lock: lock}
+	lock = nil // the session owns it until stop or process exit
 	delete(l.failing, key)
 	l.mu.Unlock()
 	return nil
@@ -265,16 +321,21 @@ func (l *javaLoader) stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), javaStopTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
-	for key, jar := range l.loaded {
+	for key, session := range l.loaded {
 		wg.Go(func() {
-			if _, err := javaagent.LoadContext(ctx, key.pid, jar, "disable"); err != nil && key.alive() {
+			if !key.alive() {
+				return
+			}
+			options := fmt.Sprintf("disable,nonce=%d", session.nonce)
+			if _, err := javaagent.LoadContext(ctx, key.pid, session.jar, options); err != nil && key.alive() {
 				logf("warning: --java: couldn't tell the agent in process %d to stop capturing: %v", key.pid, err)
 			}
 		})
 	}
 	wg.Wait()
-	for key := range l.loaded {
+	for key, session := range l.loaded {
 		l.t.UnregisterJava(uint32(key.pid))
+		session.lock.Close()
 	}
 	clear(l.loaded)
 }
@@ -286,7 +347,7 @@ func processKey(pid int) (procKey, bool) {
 		return procKey{}, false
 	}
 	s, ok := procinfo.ParseStat(stat)
-	if !ok || !s.Complete {
+	if !ok || !s.Complete || s.Exited() {
 		return procKey{}, false
 	}
 	return procKey{pid, strconv.FormatUint(s.Start, 10)}, true

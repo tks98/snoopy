@@ -6,7 +6,8 @@
 # itself, and explains what goes wrong.
 #
 # Needs Docker, kind, kubectl and Go. Run from anywhere; it makes (or reuses)
-# a cluster named snoopy-e2e, and KEEP_CLUSTER=1 leaves it when done. It
+# a cluster named snoopy-e2e. KEEP_CLUSTER=1 keeps a new cluster, and a
+# reused cluster is always kept. The script uses its own kubeconfig and
 # works in a namespace of its own, E2E_NAMESPACE (snoopy-e2e), deleted when
 # done, and nothing in it talks to anything outside the cluster.
 #
@@ -23,15 +24,28 @@ openssl_image=alpine/openssl:3.5.8@sha256:3f25da71f70eba788067daac3f3df03bd1de7a
 curl_image=curlimages/curl:8.22.0@sha256:58adaa4e8dca9c988bae2aba4ab3434a0bb2da16bbe3f92dec39ec7785166777
 java_image=eclipse-temurin:21.0.12_8-jdk@sha256:92a2a4d7a928d057e7bd999c418d66c26a34eb9a0442f3ab67721c3f88110b2d
 tmp=$(mktemp -d)
+export KUBECONFIG="$tmp/kubeconfig"
+created_cluster=false
+ns_uid=
+restricted_uid=
 plugin=
+remove_namespace() {
+	local name=$1 uid=$2
+	[ -n "$uid" ] || return 0
+	# The name could have been reused since this run created it.
+	if [ "$(kubectl get namespace "$name" -o jsonpath='{.metadata.uid}')" = "$uid" ]; then
+		kubectl delete namespace "$name" --ignore-not-found --wait=false >/dev/null
+	fi
+}
 cleanup() {
 	if [ -n "$plugin" ]; then kill "$plugin" 2>/dev/null || true; fi
-	rm -rf "$tmp"
-	if [ -z "${KEEP_CLUSTER:-}" ]; then
+	if $created_cluster && [ -z "${KEEP_CLUSTER:-}" ]; then
 		kind delete cluster --name "$cluster" >/dev/null 2>&1 || true
-	else
-		kubectl delete namespace "$ns" "$ns-restricted" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+	elif [ -n "$ns_uid" ] && [ "$(kubectl config current-context)" = "kind-$cluster" ]; then
+		remove_namespace "$ns" "$ns_uid" || true
+		remove_namespace "$ns-restricted" "$restricted_uid" || true
 	fi
+	rm -rf "$tmp"
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -54,12 +68,26 @@ until_ok() {
 snoopy_pods() { k get pods -l app.kubernetes.io/managed-by=kubectl-snoopy --no-headers 2>/dev/null | wc -l; }
 no_snoopy_pods() { [ "$(snoopy_pods)" -eq 0 ]; }
 
-kind get clusters 2>/dev/null | grep -qx "$cluster" || kind create cluster --name "$cluster" --wait 120s
-kubectl config use-context "kind-$cluster" >/dev/null
+clusters=$(kind get clusters)
+if grep -qx "$cluster" <<< "$clusters"; then
+	kind get kubeconfig --name "$cluster" > "$KUBECONFIG"
+else
+	kind create cluster --name "$cluster" --kubeconfig "$KUBECONFIG" --wait 120s
+	created_cluster=true
+fi
+[ "$(kubectl config current-context)" = "kind-$cluster" ] || fail "wrong kind context"
+
+# Creation fails if a namespace already exists. Never take it over.
+uid=$(kubectl create namespace "$ns" -o jsonpath='{.metadata.uid}')
+ns_uid=$uid
+[ -n "$ns_uid" ] || fail "no UID for namespace $ns"
+uid=$(kubectl create namespace "$ns-restricted" -o jsonpath='{.metadata.uid}')
+restricted_uid=$uid
+[ -n "$restricted_uid" ] || fail "no UID for namespace $ns-restricted"
 
 arch=$(go env GOARCH)
 mkdir -p "$tmp/image/linux/$arch"
-(cd "$root" && CGO_ENABLED=0 go build -trimpath -o "$tmp/image/linux/$arch/snoopy" .)
+(cd "$root" && CGO_ENABLED=0 GOOS=linux go build -trimpath -o "$tmp/image/linux/$arch/snoopy" .)
 cp "$root/Dockerfile" "$tmp/image/"
 # The Dockerfile copies the Java agent's jars too: built if there's a JDK,
 # else empty, which the tests without --java don't mind.
@@ -76,9 +104,6 @@ fi
 docker build -q --build-arg "TARGETPLATFORM=linux/$arch" -t "$image" "$tmp/image" >/dev/null
 kind load docker-image "$image" --name "$cluster" >/dev/null
 (cd "$here" && go build -o "$tmp/kubectl-snoopy" .)
-
-kubectl delete namespace "$ns" "$ns-restricted" --ignore-not-found --wait >/dev/null
-kubectl create namespace "$ns" >/dev/null
 
 # An HTTPS server in the cluster, with a certificate of its own making:
 # openssl s_server, answering each request with a page about the
@@ -217,12 +242,8 @@ echo "stopped with status 0, no snoopy pods left"
 
 echo "== an image that can't be pulled is said so of, not waited on"
 status=0
-"$tmp/kubectl-snoopy" -n "$ns" client --image ghcr.io/tks98/snoopy:no-such-tag > /dev/null 2> "$tmp/err" &
-plugin=$!
-until_ok 90 grep -q "ErrImagePull\|ImagePullBackOff" "$tmp/err" || { cat "$tmp/err" >&2; fail "no word of the image pull failing"; }
-kill -INT $plugin
-wait $plugin || status=$?
-plugin=
+timeout 90 "$tmp/kubectl-snoopy" -n "$ns" client --image ghcr.io/tks98/snoopy:no-such-tag > /dev/null 2> "$tmp/err" || status=$?
+grep -q "ErrImagePull\|ImagePullBackOff" "$tmp/err" || { cat "$tmp/err" >&2; fail "no word of the image pull failing"; }
 [ "$status" -eq 1 ] || { cat "$tmp/err" >&2; fail "kubectl snoopy exited with $status, not 1, after a failed pull"; }
 echo "explained: $(grep -m1 -o 'ErrImagePull\|ImagePullBackOff' "$tmp/err")"
 until_ok 30 no_snoopy_pods || fail "snoopy pods left behind after a failed pull"
@@ -313,7 +334,6 @@ YAML
 fi
 
 echo "== a namespace that doesn't allow privileged pods"
-kubectl create namespace "$ns-restricted" >/dev/null
 kubectl label namespace "$ns-restricted" pod-security.kubernetes.io/enforce=baseline --overwrite >/dev/null
 if snoopy client --debug-namespace "$ns-restricted" --count 1 > /dev/null 2> "$tmp/err"; then
 	fail "the snoopy pod was created in a baseline namespace"

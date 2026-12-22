@@ -281,8 +281,9 @@ func textSpans(data []byte) []span {
 	fields(escField)
 	for _, m := range formField.FindAllSubmatchIndex(data, -1) {
 		name := string(data[m[4]:m[5]])
-		// Names that only say so as query parameters, not in prose.
-		param := m[2] == m[3] || data[m[2]] == '&' || data[m[2]] == '?'
+		// A form's first field can follow the headers or a chunk line
+		// in the raw view, even when it starts the decoded body.
+		param := m[2] == m[3] || data[m[2]] == '&' || data[m[2]] == '?' || data[m[2]] == '\n'
 		if secretName(name) || param && secretParams[strings.ToLower(name)] {
 			out = append(out, span{start: m[6], end: m[7], field: true, name: m[4]})
 		}

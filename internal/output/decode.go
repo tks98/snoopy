@@ -178,11 +178,32 @@ func (d decoders) decode(ev *tracer.Event) decoded {
 		d.warn(startedEarly)
 	}
 	dc.data = ev.Data
+	var parts []*exchange
 	if d.filter != nil {
-		dc.filteredOut, dc.answers = d.filter.filtered(d.ex, ev, dc, d.redact)
+		parts = d.ex.touched(ev, dc)
+		// A split header cannot be matched until complete. Print the
+		// assembled message then, rather than just its final bytes.
+		for i, s := range dc.http1 {
+			if s.assembled != nil {
+				dc.http1[i].msg, dc.http1[i].raw = s.assembled, nil
+				if d.redact {
+					dc.data = nil // could start in the middle of a secret field
+				}
+			}
+		}
 	}
 	if d.redact {
 		dc = dc.redact(d.rs, connKey(ev, dc), ev.Function.Direction())
+	}
+	if d.filter != nil {
+		d.filter.keep(&dc, parts, d.redact)
+		if dc.isHTTP2 {
+			// An unparsed tail may belong to another stream.
+			dir := &d.h2.conns[http2Key{ev.PID, connOf(ev)}].dirs[ev.Function.Direction()]
+			if dir.skipped || len(dir.buf) > 0 {
+				dc.data = nil
+			}
+		}
 	}
 	if d.grep != nil && !dc.filteredOut && !dc.matches(d.grep) {
 		dc.filteredOut = true
@@ -204,6 +225,22 @@ func (dc decoded) matches(re *regexp.Regexp) bool {
 		return false
 	}
 	for _, s := range dc.http1 {
+		if dc.data == nil {
+			// A filtered call may have no raw representation left.
+			if re.Match(s.raw) {
+				return true
+			}
+			if s.msg != nil {
+				if re.MatchString(s.msg.startLine) {
+					return true
+				}
+				for _, h := range s.msg.headers {
+					if re.MatchString(h[0] + ": " + h[1]) {
+						return true
+					}
+				}
+			}
+		}
 		if re.Match(s.body.Decoded) || sseMatches(re, s.sse) || s.ws.matches(re) {
 			return true
 		}
