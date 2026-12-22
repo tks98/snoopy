@@ -4,7 +4,11 @@ package tracer
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -288,7 +292,8 @@ sys.stdin.read()
 	}
 }
 
-// When traced_tgids is full, Attach still attaches, and says so once.
+// When traced_tgids is full, Attach still attaches, and says so once, but
+// TracePID fails each time, for its caller to try again.
 func TestTracedFull(t *testing.T) {
 	requireRoot(t)
 	tr, err := New(Options{Comm: "test", PerProcess: true})
@@ -310,7 +315,11 @@ func TestTracedFull(t *testing.T) {
 	if len(funcs) == 0 || err == nil {
 		t.Fatalf("attach: %v %v, want functions and an error", funcs, err)
 	}
-	if err := tr.TracePID(uint32(os.Getppid())); err != nil {
+	err = tr.TracePID(uint32(os.Getppid()))
+	if !errors.Is(err, unix.E2BIG) {
+		t.Errorf("trace another: %v, want E2BIG", err)
+	}
+	if err := tr.RegistrationWarning(err); err != nil {
 		t.Errorf("said again: %v", err)
 	}
 }
@@ -404,7 +413,13 @@ func TestLongComm(t *testing.T) {
 	for _, noBTF := range []bool{false, true} {
 		t.Run(fmt.Sprintf("without BTF %v", noBTF), func(t *testing.T) {
 			events := startTracer(t, Options{Comm: "longcurlnameabcwanted", ignoreKernelBTF: noBTF}, systemTargets(t, discover.OpenSSL))
-			srv, _ := newServer(t)
+			// Whole names are only known while the program runs, so it's kept
+			// waiting for its response until its request was read.
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				time.Sleep(300 * time.Millisecond)
+				fmt.Fprint(w, "served")
+			}))
+			t.Cleanup(srv.Close)
 			for _, c := range []struct{ path, curl string }{{"/other", other}, {"/wanted", wanted}} {
 				if out, err := exec.Command(c.curl, "-sk", "--http1.1", srv.URL+c.path).CombinedOutput(); err != nil {
 					t.Fatalf("%s: %v: %s", c.curl, err, out)
@@ -415,5 +430,72 @@ func TestLongComm(t *testing.T) {
 				t.Errorf("%d calls of the other curl traced", n)
 			}
 		})
+	}
+}
+
+// A TLS connection through an HTTPS proxy runs inside another one. Both are
+// on the one socket, and each of its writes comes after the outer
+// connection's, which carries it as TLS records: what output.Pcap tells
+// them apart by.
+func TestTLSInTLS(t *testing.T) {
+	requireRoot(t)
+	curl := renamedTool(t, "curl", "nestcurl")
+	lib := privateLibSSL(t)
+	events := startTracer(t, Options{Comm: "nestcurl"}, []discover.Target{lib})
+	srv, _ := newServer(t)
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
+			return
+		}
+		up, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			http.Error(w, "dial", http.StatusBadGateway)
+			return
+		}
+		defer up.Close()
+		down, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer down.Close()
+		fmt.Fprint(down, "HTTP/1.1 200 OK\r\n\r\n")
+		go func() {
+			_, _ = io.Copy(up, down)
+			up.Close()
+		}()
+		_, _ = io.Copy(down, up)
+	}))
+	t.Cleanup(proxy.Close)
+
+	cmd := exec.Command(curl, "-sk", "--http1.1", "--proxy", proxy.URL, "--proxy-insecure", "--proxytunnel", srv.URL+"/nested")
+	cmd.Env = append(os.Environ(), "LD_LIBRARY_PATH="+filepath.Dir(lib.Path), "no_proxy=", "NO_PROXY=")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("curl: %v: %s", err, out)
+	}
+	isWrite := func(ev *Event, start string) bool {
+		return ev.Function.Direction() == Write && bytes.HasPrefix(ev.Data, []byte(start))
+	}
+	outer := waitFor(t, events, "the CONNECT request", func(ev *Event) bool { return isWrite(ev, "CONNECT ") })
+	inner := waitFor(t, events, "the request inside", func(ev *Event) bool { return isWrite(ev, "GET /nested ") })
+	if inner.ConnID == outer.ConnID || inner.PID != outer.PID {
+		t.Fatalf("connections %#x of %d and %#x of %d", outer.ConnID, outer.PID, inner.ConnID, inner.PID)
+	}
+	if inner.Local != outer.Local || inner.Remote != outer.Remote {
+		t.Errorf("addresses %v > %v, want the outer's %v > %v", inner.Local, inner.Remote, outer.Local, outer.Remote)
+	}
+	events.mu.Lock()
+	defer events.mu.Unlock()
+	var before *Event // the write right before the inner request
+	for _, ev := range events.events {
+		if ev == inner {
+			break
+		}
+		if ev.PID == inner.PID && ev.Function.Direction() == Write {
+			before = ev
+		}
+	}
+	if before.ConnID != outer.ConnID || !bytes.HasPrefix(before.Data, []byte("\x17\x03\x03")) {
+		t.Errorf("before the request, connection %#x wrote %d bytes, want a record on %#x", before.ConnID, before.Size, outer.ConnID)
 	}
 }

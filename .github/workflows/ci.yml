@@ -35,6 +35,11 @@ jobs:
 
       - run: go vet ./... && go vet -tags integration ./...
 
+      - name: Test canary and kernel check scripts with fake commands
+        run: |
+          .github/canary/check_test.sh
+          tools/loadcheck/run_test.sh
+
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0

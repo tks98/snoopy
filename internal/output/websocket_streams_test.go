@@ -58,6 +58,45 @@ func wsHTTP2(t *testing.T) []*tracer.Event {
 	return append(evs, ev(tracer.FuncSSLWrite, take(client)))
 }
 
+// The write of the request can return after its response was read, so that
+// the response comes first.
+func TestWebSocketHTTP2ResponseFirst(t *testing.T) {
+	evs := wsHTTP2(t)
+	// The connection's start is a call of its own.
+	start, request := *evs[0], *evs[0]
+	start.Data, request.Data = evs[0].Data[:len(http2Preface)], evs[0].Data[len(http2Preface):]
+	start.Size, request.Size = uint32(len(start.Data)), uint32(len(request.Data))
+	evs = append([]*tracer.Event{&start, evs[1], &request}, evs[2:]...)
+	got, _ := textOf(t, Options{}, evs...)
+	if !strings.Contains(got[3], `{"op":"hello"`) || !strings.Contains(got[5], "WebSocket text length=17 [FIN]\nhello ") ||
+		!strings.Contains(got[6], "WebSocket close 1000 (normal closure): bye") {
+		t.Errorf("not followed as a WebSocket:\n%s", strings.Join(got, ""))
+	}
+
+	for _, filter := range []*HTTPFilter{nil, {Paths: []string{"/chat"}}} {
+		var chats int
+		for _, e := range harWSEntries(t, harOf(t, Options{Filter: filter}, evs...)) {
+			if e.ResourceType == "websocket" {
+				chats++
+				if e.Messages == nil || len(*e.Messages) != 2 {
+					t.Errorf("filter %v: messages %v, want 2", filter != nil, e.Messages)
+				}
+			}
+		}
+		if chats != 1 {
+			t.Errorf("filter %v: %d WebSocket entries, want 1", filter != nil, chats)
+		}
+	}
+	got, _ = textOf(t, Options{Filter: &HTTPFilter{Paths: []string{"/chat"}}}, evs...)
+	if !strings.Contains(got[3], `{"op":"hello"`) || !strings.Contains(got[6], "bye") {
+		t.Errorf("--path leaves the messages out:\n%s", strings.Join(got, ""))
+	}
+	// Other streams' responses may come first too.
+	if got := requestLines(t, Options{}, evs...); !strings.Contains(got[6], "/chat") {
+		t.Errorf("--requests:\n%s", got[6])
+	}
+}
+
 func TestWebSocketHTTP2(t *testing.T) {
 	evs := wsHTTP2(t)
 	got, hidden := textOf(t, Options{}, evs...)

@@ -209,7 +209,9 @@ func newExchangeTracker() *exchangeTracker {
 	return &exchangeTracker{conns: map[harConnKey]*exConn{}}
 }
 
-// touched returns the exchanges an event is part of.
+// touched returns one exchange per segment or frame, including nil for
+// pieces we cannot attribute. Never admit a whole call just because one
+// of its exchanges matched: several streams can share a single write.
 func (t *exchangeTracker) touched(ev *tracer.Event, dc decoded) []*exchange {
 	key := connKey(ev, dc)
 	c := t.conns[key]
@@ -222,38 +224,39 @@ func (t *exchangeTracker) touched(ev *tracer.Event, dc decoded) []*exchange {
 	}
 	dir := ev.Function.Direction()
 	var out []*exchange
-	add := func(e *exchange) {
-		if e != nil && (len(out) == 0 || out[len(out)-1] != e) {
-			out = append(out, e)
-		}
-	}
 	switch {
 	case dc.isQUIC:
 		for _, it := range dc.quic {
+			var e *exchange
 			switch {
 			case it.HTTP3 == "HEADERS" && it.Headers != nil:
-				add(c.headers(dir, it.Stream, it.Headers))
+				e = c.headers(dir, it.Stream, it.Headers)
 			case strings.HasPrefix(it.HTTP3, "DATA"):
-				add(c.streams.get(it.Stream))
+				e = c.streams.get(it.Stream)
 			}
+			out = append(out, e)
 		}
 	case dc.isHTTP2:
 		for _, f := range dc.http2 {
+			var e *exchange
 			switch {
-			case f.Headers != nil:
-				add(c.headers(dir, uint64(f.Stream), f.Headers))
+			case f.Headers != nil && !f.push:
+				e = c.headers(dir, uint64(f.Stream), f.Headers)
 			case f.Type == "DATA":
-				add(c.streams.get(uint64(f.Stream)))
+				e = c.streams.get(uint64(f.Stream))
 			}
+			out = append(out, e)
 		}
 	default:
 		for _, s := range dc.http1 {
+			var e *exchange
 			switch {
-			case s.msg != nil:
-				add(c.http1(dir, s.msg, s.lateRequest))
+			case s.message() != nil:
+				e = c.http1(dir, s.message(), s.lateRequest)
 			case s.inBody || s.body.Encoding != "" || s.ws != nil: // WebSocket after its handshake too
-				add(c.current[dir])
+				e = c.current[dir]
 			}
+			out = append(out, e)
 		}
 	}
 	// A response's end ends its exchange.
@@ -314,6 +317,8 @@ func (c *exConn) headers(dir tracer.Direction, stream uint64, fields []hpack.Hea
 	}
 	e := c.streams.get(stream)
 	switch {
+	case method == "CONNECT" && e != nil && e.method == "" && e.reqDir == dir:
+		e.method, e.path = method, path // its response came first (see http2Conn.wsAnswers)
 	case method != "":
 		e = &exchange{method: method, path: path, reqDir: dir}
 		c.streams.set(stream, e)
@@ -327,23 +332,43 @@ func (c *exConn) headers(dir tracer.Direction, stream uint64, fields []hpack.Hea
 	return e
 }
 
-// filtered reports whether an event is left out by the filter, and if it
-// isn't, the requests of the responses it carries, to say which they
-// answer when Status is set (else ""), their secrets masked with redact.
-func (f *HTTPFilter) filtered(t *exchangeTracker, ev *tracer.Event, dc decoded, redact bool) (out bool, answers string) {
+// keep removes unrelated pieces before grep and printing. The raw TLS
+// call cannot be shown if it would also include omitted pieces.
+func (f *HTTPFilter) keep(dc *decoded, parts []*exchange, redact bool) {
 	var matched []string
-	for _, e := range t.touched(ev, dc) {
-		if !f.match(e) {
+	var last *exchange
+	n := 0
+	for i, e := range parts {
+		if e == nil || !f.match(e) {
 			continue
 		}
-		if len(f.Status) > 0 {
+		if len(f.Status) > 0 && e != last {
 			matched = append(matched, e.label(redact))
-		} else {
-			return false, ""
+			last = e
 		}
+		switch {
+		case dc.isQUIC:
+			dc.quic[n] = dc.quic[i]
+		case dc.isHTTP2:
+			dc.http2[n] = dc.http2[i]
+		default:
+			dc.http1[n] = dc.http1[i]
+		}
+		n++
 	}
-	if len(matched) == 0 {
-		return true, ""
+	switch {
+	case dc.isQUIC:
+		dc.quic = dc.quic[:n]
+	case dc.isHTTP2:
+		dc.http2 = dc.http2[:n]
+	default:
+		dc.http1 = dc.http1[:n]
 	}
-	return false, "for " + strings.Join(matched, ", ")
+	dc.filteredOut = n == 0
+	if n != len(parts) {
+		dc.data = nil
+	}
+	if len(matched) > 0 {
+		dc.answers = "for " + strings.Join(matched, ", ")
+	}
 }

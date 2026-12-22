@@ -197,9 +197,91 @@ func TestExchangeStreamsBounded(t *testing.T) {
 	}
 	// HTTP/1.x requests that aren't answered.
 	for i := 0; i < 3*maxQueued; i++ {
-		ex.touched(req, decoded{http1: []http1Segment{{msg: &httpMessage{startLine: "GET / HTTP/1.1"}}}})
+		ex.touched(req, decoded{http1: []http1Segment{{msg: &httpMessage{startLine: "GET / HTTP/1.1", complete: true}}}})
 	}
 	if n := len(conn().queue); n > maxQueued {
 		t.Errorf("%d requests queued", n)
+	}
+}
+
+// HTTP/1.x headers can end in a later call, including when the first
+// call did not have enough bytes to recognize the protocol yet.
+func TestExchangeSplitHeaders(t *testing.T) {
+	const req = "GET /one HTTP/1.1\r\nHost: example.com\r\nX-Test: value\r\n\r\n"
+	const resp = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Type: text/plain\r\n\r\nabc"
+	want := "GET https://example.com/one HTTP/1.1 → 200, text/plain, 3 bytes, 2ms"
+	for _, splitRequest := range []bool{true, false} {
+		limit := len(resp)
+		if splitRequest {
+			limit = len(req)
+		}
+		for i := 1; i < limit; i++ {
+			var evs []*tracer.Event
+			if splitRequest {
+				evs = []*tracer.Event{event(tracer.FuncSSLWrite, req[:i]), event(tracer.FuncSSLWrite, req[i:]), event(tracer.FuncSSLRead, resp)}
+			} else {
+				evs = []*tracer.Event{event(tracer.FuncSSLWrite, req), event(tracer.FuncSSLRead, resp[:i]), event(tracer.FuncSSLRead, resp[i:])}
+			}
+			lines := requestLines(t, Options{}, evs...)
+			if got := lines[2]; !strings.Contains(got, want) || strings.Count(got, "GET ") != 1 {
+				t.Fatalf("split request=%t at %d: got %q, want %q", splitRequest, i, got, want)
+			}
+			var buf bytes.Buffer
+			j := NewJSON(&buf, Options{Filter: &HTTPFilter{Paths: []string{"/one"}}})
+			for _, ev := range evs {
+				if err := j.Print(ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strings.Count(buf.String(), `"type":"request"`) != 1 || strings.Count(buf.String(), `"type":"response"`) != 1 ||
+				!strings.Contains(buf.String(), "example.com") {
+				t.Fatalf("split request=%t at %d: filtered output %s", splitRequest, i, buf.String())
+			}
+		}
+	}
+}
+
+// A call containing an included and an excluded exchange must not carry
+// the excluded one through another representation, such as raw bytes.
+func TestFilterMixedExchanges(t *testing.T) {
+	h1 := event(tracer.FuncSSLWrite, "GET /selected HTTP/1.1\r\nHost: x\r\n\r\nGET /unrelated HTTP/1.1\r\nHost: x\r\n\r\n")
+	client := newHTTP2Writer(true)
+	for i, path := range []string{"/unrelated", "/selected"} {
+		client.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: uint32(i*2 + 1), EndStream: true, EndHeaders: true, BlockFragment: client.block(":method", "GET", ":scheme", "https", ":authority", "x", ":path", path)})
+	}
+	h2 := events(tracer.FuncSSLWrite, client.buf.Bytes(), 1<<16)[0]
+	req := func(id uint64, path string) []byte {
+		fields := cat([]byte{0, 0, 0xd1, 0xd7}, literalField(":authority", "x"), literalField(":path", path))
+		return streamFrameBytes(id, 0, h3Frame(1, fields), true)
+	}
+	h3 := quicEvent(tracer.FuncQUICSend, cat(req(0, "/unrelated"), req(4, "/selected")))
+	for name, ev := range map[string]*tracer.Event{"h1": h1, "h2": h2, "h3": h3} {
+		t.Run(name, func(t *testing.T) {
+			opts := Options{Filter: &HTTPFilter{Paths: []string{"/selected"}}}
+			dc := newDecoders(opts).decode(ev)
+			if dc.filteredOut || len(dc.data) != 0 {
+				t.Fatalf("filtered out=%t, raw length=%d", dc.filteredOut, len(dc.data))
+			}
+			for _, redact := range []bool{false, true} {
+				opts.Redact = redact
+				var out bytes.Buffer
+				for _, p := range []Printer{NewText(&out, opts), NewJSON(&out, opts), NewBrief(&out, opts)} {
+					out.Reset()
+					if err := p.Print(ev); err != nil {
+						t.Fatal(err)
+					}
+					if !strings.Contains(out.String(), "/selected") || strings.Contains(out.String(), "unrelated") || strings.Contains(out.String(), "data_base64") {
+						t.Errorf("%T redacted=%t: %s", p, redact, out.String())
+					}
+				}
+			}
+			var hex bytes.Buffer
+			if err := NewText(&hex, Options{Hex: true, Filter: opts.Filter}).Print(ev); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(hex.String(), "raw bytes omitted") || strings.Contains(hex.String(), "00000000") {
+				t.Errorf("hex output: %s", hex.String())
+			}
+		})
 	}
 }

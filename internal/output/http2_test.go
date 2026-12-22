@@ -311,3 +311,68 @@ func TestHTTP2ServerSettingsFirst(t *testing.T) {
 		}
 	}
 }
+
+// The payload and the length byte of padding can each fall in their own
+// call. A promise uses the parent's stream, including its CONTINUATION,
+// but must not steal the parent's response.
+func TestHTTP2ExtensionPushAndPadding(t *testing.T) {
+	client, server := newHTTP2Writer(true), newHTTP2Writer(false)
+	client.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, EndStream: true, EndHeaders: true,
+		BlockFragment: client.block(":method", "GET", ":scheme", "https", ":authority", "example.com", ":path", "/parent")})
+	server.fr.WriteRawFrame(0xc, 0, 0, []byte("\x00\x13https://example.com"))
+	promise := server.block(":method", "GET", ":scheme", "https", ":authority", "example.com", ":path", "/pushed", "x-reused", "shared")
+	server.fr.WritePushPromise(http2.PushPromiseParam{StreamID: 1, PromiseID: 2, BlockFragment: promise[:3]})
+	server.fr.WriteContinuation(1, true, promise[3:])
+	server.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, EndHeaders: true, BlockFragment: server.block(":status", "200", "x-reused", "shared")})
+	server.fr.WriteDataPadded(1, true, []byte("abc"), []byte{0, 0})
+	if !http2Aligned(server.buf.Bytes()) {
+		t.Fatal("SETTINGS followed by ORIGIN not recognized")
+	}
+	if http2Aligned(afterFirstFrame(server.buf.Bytes())) {
+		t.Fatal("extension alone used to identify HTTP/2")
+	}
+	for _, step := range []int{1, 10, 1 << 16} {
+		evs := append(events(tracer.FuncSSLWrite, client.buf.Bytes(), 1<<16), events(tracer.FuncSSLRead, server.buf.Bytes(), step)...)
+		var buf bytes.Buffer
+		h := NewHAR(&buf, "test", Options{})
+		d := newDecoders(Options{Filter: &HTTPFilter{Paths: []string{"/parent"}}})
+		var data []byte
+		for _, ev := range evs {
+			if err := h.Print(ev); err != nil {
+				t.Fatal(err)
+			}
+			dc := d.decode(ev)
+			for _, f := range dc.http2 {
+				if f.push {
+					t.Fatal("push promise matched the parent filter")
+				}
+				data = append(data, f.Data...)
+			}
+		}
+		if err := h.Close(); err != nil {
+			t.Fatal(err)
+		}
+		entries := readHAR(t, buf.Bytes()).Log.Entries
+		if len(entries) != 1 || entries[0].Response.Status != 200 || entries[0].Response.Content.Text != "abc" || entries[0].Response.BodySize != 3 || string(data) != "abc" {
+			t.Fatalf("step %d: entries=%+v filtered data=%q", step, entries, data)
+		}
+	}
+}
+
+func TestHTTP2ResetTime(t *testing.T) {
+	for _, headers := range []bool{false, true} {
+		client, server := newHTTP2Writer(true), newHTTP2Writer(false)
+		client.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, EndStream: true, EndHeaders: true,
+			BlockFragment: client.block(":method", "GET", ":scheme", "https", ":authority", "example.com", ":path", "/reset")})
+		if headers {
+			server.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, EndHeaders: true, BlockFragment: server.block(":status", "200")})
+		}
+		before := server.buf.Len()
+		server.fr.WriteRSTStream(1, http2.ErrCodeCancel)
+		evs := append(events(tracer.FuncSSLWrite, client.buf.Bytes(), 1<<16), events(tracer.FuncSSLRead, server.buf.Bytes(), before)...)
+		after := requestLines(t, Options{}, evs...)
+		if got := after[len(after)-1]; !strings.Contains(got, "reset") || !strings.HasSuffix(got, ", 2ms\n") {
+			t.Errorf("response headers=%t, got %q", headers, got)
+		}
+	}
+}

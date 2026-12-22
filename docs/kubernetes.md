@@ -42,6 +42,7 @@ kubectl snoopy -l app=checkout -n shop   # every pod with these labels
 kubectl snoopy POD --brief               # one line per call
 kubectl snoopy POD --json --port 443     # JSON, port 443 only
 kubectl snoopy deploy/checkout --java    # Java's own TLS too, through snoopy's agent
+kubectl snoopy POD -- --requests         # one line per HTTP exchange
 kubectl snoopy POD -- --max-size 65536   # any of snoopy's flags, after --
 kubectl snoopy POD -- --quiet --har - > requests.har   # a HAR file, when you stop it (see below)
 kubectl snoopy --cleanup                 # delete snoopy pods left behind
@@ -52,7 +53,11 @@ replicaset, job or service (`deploy/checkout`, `sts/db`, `svc/api`), or
 `-l` with a label selector, and traces the pods those select. It runs one
 snoopy pod per node, for all of the pods there, at most `--max-nodes` (10)
 of them, and merges their output an event at a time, with their messages
-marked by node.
+marked by node. A broad selector can also match the plugin's own debug
+pods. The plugin excludes pods labeled
+`app.kubernetes.io/managed-by=kubectl-snoopy` from the start and while
+following. When merging output, it stops with an error if it buffers more
+than 128 MiB from a stream without a complete event.
 
 It also follows them: pods that start later (a rollout, a scale-up) and
 containers that restart (a crash loop, which gives them a new ID) are
@@ -60,7 +65,13 @@ traced as they come, by new snoopy pods, a node's together if they start
 within a couple of seconds of each other, and a snoopy pod whose containers
 are all gone is deleted. A new container's first calls can be missed while
 its snoopy pod starts. `--no-follow` traces only what's running at the
-start; with `--count`, which applies to each snoopy pod, it doesn't follow.
+start. A positive `--count` or `--duration` also disables following.
+Each snoopy pod applies its own limit. For example, with
+`kubectl snoopy POD -- --duration 10s` the ten seconds start when snoopy
+starts tracing. A positive `--max-duration` also bounds the plugin's wait
+for a finite run, including pod startup. If a session fails or ends unexpectedly while
+following, the plugin stops with an error and cleans up the other snoopy
+pods unless you used `--keep`.
 
 `--har -` and `--pcap -` write one snoopy's file to stdout, and two snoopy
 pods' files one after the other would make neither readable. So with them

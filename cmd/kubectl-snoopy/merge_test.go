@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -101,4 +103,62 @@ func TestMergeFlushWhileWriting(t *testing.T) {
 		_ = p.Flush()
 	}
 	wg.Wait()
+}
+
+func TestMergeRequestsWhileFollowing(t *testing.T) {
+	mode, err := parseMode([]string{"--requests"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out lockedBuffer
+	s := newMerger(&out, !mode.lines).stream()
+	defer s.Flush()
+	line := "12:00:00.000001 example GET / 200\n"
+	if _, err := s.Write([]byte(line + line[:5])); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != line {
+		t.Fatalf("before flush: %q", out.String())
+	}
+}
+
+func TestMergeFailuresStopExec(t *testing.T) {
+	for _, tooLarge := range []bool{true, false} {
+		ctx, cancel := context.WithCancel(t.Context())
+		reader, writer := io.Pipe()
+		reader.Close()
+		m := newMerger(writer, false)
+		m.cancel = cancel
+		s := m.stream()
+		data := "message\n"
+		if tooLarge {
+			m.limit = 4
+			data = "too long"
+		}
+		_, err := s.Write([]byte(data))
+		stopped := ctx.Err() != nil
+		cancel()
+		if err == nil || !stopped || s.Flush() != err {
+			t.Errorf("tooLarge=%t: stopped=%t, error %v", tooLarge, stopped, err)
+		}
+	}
+}
+
+func TestSingleSessionOutput(t *testing.T) {
+	var buf bytes.Buffer
+	m := newMerger(&buf, true)
+	b := []byte{0, 1, 2, 3}
+	if n, err := m.Write(b); err != nil || n != len(b) || !bytes.Equal(buf.Bytes(), b) {
+		t.Fatalf("buffered binary output: %d %v", n, err)
+	}
+	reader, writer := io.Pipe()
+	reader.Close()
+	defer writer.Close()
+	m = newMerger(writer, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m.cancel = cancel
+	if _, err := m.Write(b); err == nil || m.Flush() != err || ctx.Err() == nil {
+		t.Fatal("lost output error")
+	}
 }

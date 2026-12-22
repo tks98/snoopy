@@ -30,8 +30,11 @@ import (
 // are paired in order on an HTTP/1.x connection, and by stream on HTTP/2
 // and HTTP/3. Bodies are shown decompressed, up to maxHARBody each.
 type HAR struct {
-	mu      sync.Mutex // Print, WriteFile and Close may run at once
-	dirty   bool       // entries changed since the last WriteFile
+	mu      sync.Mutex  // Print, WriteFile and Close may run at once
+	writeMu sync.Mutex  // serialize snapshots, leaving Print free during disk I/O
+	saved   os.FileInfo // file successfully published by this writer
+	dirty   bool        // entries changed since the last WriteFile
+	omitted int         // eligible entries past the limit
 	w       io.Writer
 	dec     decoders
 	version string
@@ -89,7 +92,8 @@ type harEntry struct {
 	server     netip.AddrPort
 	conn       string
 	respAt     time.Time // when the response's headers arrived
-	kept       bool      // in HAR.entries
+	kept       bool      // keep body bytes, including while waiting for a status
+	listed     bool      // admitted or counted among omissions
 	ended      bool      // done was called for it
 	reset      bool      // its stream was reset
 	announced  bool      // Requests printed it as streaming
@@ -164,7 +168,7 @@ func (h *HAR) Print(ev *tracer.Event) error {
 	case dc.isHTTP2:
 		for _, f := range dc.http2 {
 			switch {
-			case f.Headers != nil:
+			case f.Headers != nil && !f.push:
 				h.headers(c, ev, dir, uint64(f.Stream), f.Headers, "HTTP/2")
 				if f.IsSSE { // trailers ending an event stream
 					h.data(c, ev, dir, uint64(f.Stream), nil, bodyPart{}, f.SSE, nil)
@@ -180,8 +184,12 @@ func (h *HAR) Print(ev *tracer.Event) error {
 				if e := c.current[dir]; e != nil {
 					e.webSocket(ev.Time, dir, s.ws)
 				}
-			case s.msg != nil:
-				h.http1Message(c, ev, dir, s.msg, s.lateRequest)
+			case s.message() != nil:
+				msgEvent := *ev
+				if !s.started.IsZero() && !strings.HasPrefix(s.message().startLine, "HTTP/") {
+					msgEvent.Time = s.started
+				}
+				h.http1Message(c, &msgEvent, dir, s.message(), s.lateRequest)
 			case s.inBody || s.body.Encoding != "":
 				if e := c.current[dir]; e != nil {
 					e.add(dir, s.raw, s.payload, s.body)
@@ -204,6 +212,9 @@ func (h *HAR) Print(ev *tracer.Event) error {
 		if e := c.streams.get(end.id); e != nil && (end.reset || dir != e.reqDir) {
 			c.streams.finish(end.id)
 			e.reset = end.reset
+			if end.reset {
+				e.end = ev.Time
+			}
 			h.ended(e)
 		}
 	}
@@ -247,11 +258,40 @@ func (h *HAR) newEntry(ev *tracer.Event, version string, reqDir tracer.Direction
 	} else {
 		e.server = ev.Local
 	}
-	if len(h.entries) < h.maxKept {
-		h.entries = append(h.entries, e)
-		e.kept = true
-	}
 	return e
+}
+
+// retain reserves a slot only for an exchange whose headers match. With a
+// status filter, keep the request bytes while it awaits its final response.
+func (h *HAR) retain(e *harEntry) {
+	if h.maxKept == 0 || e.listed {
+		return
+	}
+	if h.filter != nil {
+		f := *h.filter
+		pending := len(f.Status) > 0 && !e.resp.seen
+		if pending {
+			f.Status = nil
+		}
+		if !f.match(&exchange{method: e.req.method, path: e.req.target, status: e.resp.status}) {
+			e.kept = false
+			e.req.body, e.ws = nil, nil
+			return
+		}
+		if pending {
+			e.kept = len(h.entries) < h.maxKept
+			return
+		}
+	}
+	if len(h.entries) >= h.maxKept {
+		e.kept = false
+		e.req.body, e.ws = nil, nil
+		h.omitted++
+		e.listed = true // counted once, even if the response follows
+		return
+	}
+	h.entries = append(h.entries, e)
+	e.kept, e.listed = true, true
 }
 
 // add adds bytes of a message's body, sent in direction dir: raw as sent,
@@ -301,6 +341,7 @@ func (h *HAR) http1Message(c *harConn, ev *tracer.Event, dir tracer.Direction, m
 			e = h.newEntry(ev, version, opposite(dir))
 		}
 		e.resp = harMessage{seen: true, status: n, reason: reason, version: version, headers: m.headers}
+		h.retain(e)
 		e.end, e.respAt = ev.Time, ev.Time
 		c.current[dir] = e
 		h.touch(e, dir)
@@ -312,6 +353,7 @@ func (h *HAR) http1Message(c *harConn, ev *tracer.Event, dir tracer.Direction, m
 		// The request of the 101 before it, whose call returned later.
 		e.req = harMessage{seen: true, method: method, target: target, version: version, headers: m.headers, scheme: "https",
 			authority: headerValue(m.headers, "host")}
+		h.retain(e)
 		c.current[dir] = e
 		return
 	}
@@ -322,6 +364,7 @@ func (h *HAR) http1Message(c *harConn, ev *tracer.Event, dir tracer.Direction, m
 			e.req.authority = hd[1]
 		}
 	}
+	h.retain(e)
 	c.queue = append(c.queue, e)
 	if len(c.queue) > maxQueued {
 		c.queue = c.queue[1:]
@@ -350,10 +393,20 @@ func (h *HAR) headers(c *harConn, ev *tracer.Event, dir tracer.Direction, stream
 	e := c.streams.get(stream)
 	switch {
 	case method != "":
-		e = h.newEntry(ev, version, dir)
+		// A CONNECT's write can return after its response was read (see
+		// http2Conn.wsAnswers): then it's the request of that entry.
+		late := method == "CONNECT" && e != nil && !e.req.seen && !e.ended && e.reqDir == dir
+		if !late {
+			e = h.newEntry(ev, version, dir)
+		}
 		e.req = harMessage{seen: true, method: method, target: path, authority: authority, scheme: cmpOr(scheme, "https"),
 			version: version, headers: headers}
+		h.retain(e)
 		c.streams.set(stream, e)
+		if late && e.resp.status >= 200 && e.resp.status < 300 {
+			e.tunnel = cmpOr(headerValue(headers, ":protocol"), "tunnel")
+			h.ended(e)
+		}
 	case status != "":
 		n, _ := strconv.Atoi(status)
 		if n >= 100 && n < 200 && n != 101 {
@@ -364,6 +417,7 @@ func (h *HAR) headers(c *harConn, ev *tracer.Event, dir tracer.Direction, stream
 			c.streams.set(stream, e)
 		}
 		e.resp = harMessage{seen: true, status: n, version: version, headers: headers}
+		h.retain(e)
 		e.end, e.respAt = ev.Time, ev.Time
 		h.touch(e, dir)
 		if e.req.method == "CONNECT" && n >= 200 && n < 300 {
@@ -435,8 +489,12 @@ func (e *harEntry) url(req *harMessage) url.URL {
 		u.Host = e.server.String()
 	}
 	target := cmpOr(req.target, "/")
-	if parsed, err := url.ParseRequestURI(target); err == nil && parsed.IsAbs() {
-		u = *parsed // an absolute target, as to a proxy
+	if parsed, err := url.ParseRequestURI(target); err == nil {
+		if parsed.IsAbs() {
+			return *parsed
+		}
+		u.Path, u.RawPath = parsed.Path, parsed.RawPath
+		u.RawQuery, u.ForceQuery = parsed.RawQuery, parsed.ForceQuery
 	} else {
 		path, query, _ := strings.Cut(target, "?")
 		u.Path, u.RawQuery = path, query
@@ -458,46 +516,81 @@ func cmpOr(a, b string) string {
 	return b
 }
 
+// snapshot copies the mutable parts of each entry. Headers, body bytes
+// and completed WebSocket messages are append-only, so the snapshot can
+// share their existing slice prefixes with the event reader.
+func (h *HAR) snapshot() *HAR {
+	h.mu.Lock()
+	snap := &HAR{version: h.version, redact: h.redact, omitted: h.omitted, entries: make([]*harEntry, len(h.entries))}
+	for i, entry := range h.entries {
+		e := *entry
+		if entry.ws != nil {
+			ws := *entry.ws
+			e.ws = &ws
+		}
+		snap.entries[i] = &e
+	}
+	h.mu.Unlock()
+	// A status filter admits entries in response order.
+	if h.filter != nil && len(h.filter.Status) > 0 {
+		slices.SortStableFunc(snap.entries, func(a, b *harEntry) int { return a.start.Compare(b.start) })
+	}
+	return snap
+}
+
 // Close writes the log to the writer NewHAR was given, if any.
 func (h *HAR) Close() error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
 	if h.w == nil {
 		return nil
 	}
-	return h.encode(h.w)
+	return h.snapshot().encode(h.w)
 }
 
-// WriteFile writes the log to path, if it changed since the last time:
-// to a temporary file in its directory first, renamed over it, so that
-// path always holds a whole log, even if snoopy is killed while writing.
+// WriteFile publishes a complete, private snapshot by atomic rename.
+// An existing file is never assumed to belong to this capture.
 func (h *HAR) WriteFile(path string) error {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if info != nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file (use --har - to stream)", path)
+	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if !h.dirty {
-		if _, err := os.Stat(path); err == nil {
-			return nil
-		}
+	skip := !h.dirty && h.saved != nil && info != nil && os.SameFile(info, h.saved) &&
+		info.Size() == h.saved.Size() && info.ModTime().Equal(h.saved.ModTime()) && info.Mode().Perm()&0077 == 0
+	h.mu.Unlock()
+	if skip {
+		return nil
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name()) // if it wasn't renamed
+	defer os.Remove(f.Name())
+	h.mu.Lock()
+	h.dirty = false
+	h.mu.Unlock()
+	h.saved = nil // even a failed write must be retried
 	bw := bufio.NewWriter(f)
-	err = h.encode(bw)
-	err = errors.Join(err, bw.Flush(), f.Chmod(0o644), f.Close())
-	if err != nil {
+	err = h.snapshot().encode(bw)
+	err = errors.Join(err, bw.Flush(), GiveToSudoUser(f))
+	info, statErr := f.Stat()
+	if err = errors.Join(err, statErr, f.Close()); err != nil {
 		return err
 	}
 	if err := os.Rename(f.Name(), path); err != nil {
 		return err
 	}
-	h.dirty = false
+	h.saved = info
 	return nil
 }
 
-// encode writes the log as one JSON document. h.mu is held.
+// encode writes a snapshot as one JSON document.
 func (h *HAR) encode(w io.Writer) error {
 	type nv struct {
 		Name  string `json:"name"`
@@ -576,9 +669,6 @@ func (h *HAR) encode(w io.Writer) error {
 	var entries []entry
 	for _, e := range h.entries {
 		req, resp := &e.req, &e.resp
-		if h.filter != nil && !h.filter.match(&exchange{method: req.method, path: req.target, status: resp.status}) {
-			continue
-		}
 		if h.redact {
 			req, resp = req.redacted(), resp.redacted()
 		}
@@ -643,12 +733,15 @@ func (h *HAR) encode(w io.Writer) error {
 	if entries == nil {
 		entries = []entry{}
 	}
-	log := map[string]any{"log": map[string]any{
+	log := map[string]any{
 		"version": "1.2",
 		"creator": map[string]string{"name": "snoopy", "version": h.version},
 		"entries": entries,
-	}}
+	}
+	if h.omitted > 0 {
+		log["comment"] = fmt.Sprintf("%d matching entries omitted at the entry limit", h.omitted)
+	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	return enc.Encode(log)
+	return enc.Encode(map[string]any{"log": log})
 }

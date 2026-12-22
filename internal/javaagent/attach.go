@@ -287,16 +287,21 @@ func quote(s string) string {
 // off, on its command line or in the variables the java launcher and the
 // JVM read options from.
 func attachDisabled(pid int) bool {
+	env, _ := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	cmd, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	return disabledByOptions(env, cmd)
+}
+
+func disabledByOptions(env, cmd []byte) bool {
 	disabled := false
-	scan := func(file, prefix string) {
-		data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/%s", pid, file))
+	scan := func(data []byte, prefix string) {
 		for _, arg := range bytes.Split(data, []byte{0}) {
 			s, ok := strings.CutPrefix(string(arg), prefix)
 			if !ok {
 				continue
 			}
 			for _, opt := range strings.Fields(s) {
-				switch opt {
+				switch strings.Trim(opt, `"'`) {
 				case "-XX:+DisableAttachMechanism":
 					disabled = true
 				case "-XX:-DisableAttachMechanism":
@@ -306,9 +311,11 @@ func attachDisabled(pid int) bool {
 		}
 	}
 	// JAVA_TOOL_OPTIONS and JDK_JAVA_OPTIONS come before the command line.
-	scan("environ", "JAVA_TOOL_OPTIONS=")
-	scan("environ", "JDK_JAVA_OPTIONS=")
-	scan("cmdline", "")
+	scan(env, "JAVA_TOOL_OPTIONS=")
+	scan(env, "JDK_JAVA_OPTIONS=")
+	scan(cmd, "")
+	// HotSpot processes _JAVA_OPTIONS last, overriding command-line flags.
+	scan(env, "_JAVA_OPTIONS=")
 	return disabled
 }
 

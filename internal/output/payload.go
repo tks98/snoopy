@@ -146,6 +146,7 @@ var http2FrameTypes = []string{
 // cut off. A call of just a frame header also counts, since Firefox reads
 // each frame's header on its own.
 func http2Aligned(b []byte) bool {
+	server := http2ServerPreface(b)
 	complete := 0
 	if len(b) == 9 {
 		complete++ // if valid, below
@@ -154,7 +155,9 @@ func http2Aligned(b []byte) bool {
 		length := int(b[0])<<16 | int(b[1])<<8 | int(b[2])
 		typ, flags := b[3], b[4]
 		stream := binary.BigEndian.Uint32(b[5:9])
-		if !validHTTP2Frame(typ, flags, length, stream) {
+		// A valid initial SETTINGS frame can be followed by extensions.
+		extension := server && complete > 0 && int(typ) >= len(http2FrameTypes)
+		if !extension && !validHTTP2Frame(typ, flags, length, stream) {
 			return false
 		}
 		if 9+length > len(b) {

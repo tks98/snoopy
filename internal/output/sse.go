@@ -415,8 +415,7 @@ func redactSSE(events []sseEvent) []sseEvent {
 	}
 	out := make([]sseEvent, len(events))
 	for i, e := range events {
-		e.Data = string(redactText([]byte(e.Data)))
-		e.ID = string(redactText([]byte(e.ID)))
+		e.Type, e.ID, e.Data = redactEventFields(e.Type, e.ID, e.Data)
 		e.Comments = redactLines(e.Comments)
 		out[i] = e
 	}
@@ -428,4 +427,9 @@ func sseMatches(re *regexp.Regexp, events []sseEvent) bool {
 	return slices.ContainsFunc(events, func(e sseEvent) bool {
 		return re.MatchString(e.Data) || re.MatchString(e.Type) || slices.ContainsFunc(e.Comments, re.MatchString)
 	})
+}
+
+// Every rendering of a server-sent event must mask the same fields.
+func redactEventFields(name, id, data string) (string, string, string) {
+	return string(redactText([]byte(name))), string(redactText([]byte(id))), string(redactText([]byte(data)))
 }

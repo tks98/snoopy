@@ -42,3 +42,9 @@ func ParseStat(data []byte) (Stat, bool) {
 	}
 	return s, true
 }
+
+// Exited includes zombies waiting for a parent to reap them. A zombie
+// thread-group leader can still have other live threads.
+func (s Stat) Exited() bool {
+	return s.Threads == 0 || s.State == 'Z' && s.Threads == 1 || s.State == 'X'
+}

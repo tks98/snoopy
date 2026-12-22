@@ -26,8 +26,8 @@ func TestFileToStdout(t *testing.T) {
 		"--host - --verbose":     "",
 		"--quiet --pcap=- --hex": "--pcap",
 	} {
-		if got := fileToStdout(strings.Fields(args)); got != want {
-			t.Errorf("%s: %q, want %q", args, got, want)
+		if got, err := parseMode(strings.Fields(args)); err != nil || got.file != want {
+			t.Errorf("%s: %q, %v, want %q", args, got.file, err, want)
 		}
 	}
 }
@@ -133,5 +133,35 @@ func TestRemoveWaits(t *testing.T) {
 	<-second
 	if _, err := cs.CoreV1().Pods("shop").Get(context.Background(), "snoopy-x", metav1.GetOptions{}); err == nil {
 		t.Error("not deleted")
+	}
+}
+
+func TestForwardedMode(t *testing.T) {
+	for _, tc := range []struct {
+		args          string
+		lines, finite bool
+	}{
+		{"--requests", true, false},
+		{"-requests=true --duration 10s", true, true},
+		{"-brief --count=1", true, true},
+		{"--json=true -count 1", true, true},
+		{"--json --json=false -duration=1s", false, true},
+		{"-count=0 --duration=0", false, false},
+		{"--grep --count --path --requests", false, false},
+		{"-count 1 --count 0", false, false},
+	} {
+		mode, err := parseMode(strings.Fields(tc.args))
+		if err != nil || mode.lines != tc.lines || mode.finite != tc.finite {
+			t.Errorf("%s: %+v, %v", tc.args, mode, err)
+		}
+	}
+	for _, args := range []string{"--count -1", "-count=bad", "--duration=-1ms", "-duration", "--requests=no"} {
+		if _, err := parseMode(strings.Fields(args)); err == nil {
+			t.Errorf("accepted %q", args)
+		}
+	}
+	o := &options{count: -1}
+	if err := o.run(t.Context(), "example", nil); err == nil || !strings.Contains(err.Error(), "negative") {
+		t.Errorf("negative plugin count: %v", err)
 	}
 }

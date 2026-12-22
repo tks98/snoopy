@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -129,5 +130,38 @@ func TestLoadCancelled(t *testing.T) {
 	case <-quits:
 	case <-time.After(time.Second):
 		t.Error("not signalled")
+	}
+}
+
+// HotSpot processes _JAVA_OPTIONS after command-line flags. A missed
+// disable here would make the attach trigger ask the JVM for a thread dump.
+func TestAttachDisabledOptions(t *testing.T) {
+	const disable = "-XX:+DisableAttachMechanism"
+	const enable = "-XX:-DisableAttachMechanism"
+	for _, tc := range []struct {
+		env, cmd string
+		want     bool
+	}{
+		{"_JAVA_OPTIONS=" + disable, enable, true},
+		{"_JAVA_OPTIONS=" + enable, disable, false},
+		{"_JAVA_OPTIONS=-Xmx512m \"" + disable + "\"", "", true},
+		{"_JAVA_OPTIONS=" + disable + "\x00JAVA_TOOL_OPTIONS=" + enable, enable, true},
+		{"JAVA_TOOL_OPTIONS=" + disable + "\x00JDK_JAVA_OPTIONS=" + enable, "", false},
+		{"JDK_JAVA_OPTIONS=" + disable, enable, false},
+		{"IGNORED=" + disable, "", false},
+	} {
+		if got := disabledByOptions([]byte(tc.env), []byte("java\x00"+tc.cmd+"\x00")); got != tc.want {
+			t.Errorf("env %q, cmd %q: disabled %t, want %t", tc.env, tc.cmd, got, tc.want)
+		}
+	}
+}
+
+func TestDisabledInJavaOptionsSkipsTrigger(t *testing.T) {
+	t.Setenv("_JAVA_OPTIONS", "-XX:+DisableAttachMechanism")
+	cmd, _ := startFakeJVM(t)
+	// This fake listener would time out if the signal were sent.
+	_, err := Load(cmd.Process.Pid, "/nonexistent.jar", "", time.Second)
+	if err == nil || !strings.Contains(err.Error(), "runs with -XX:+DisableAttachMechanism") {
+		t.Fatalf("missing startup-option guard: %v", err)
 	}
 }

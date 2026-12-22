@@ -277,57 +277,36 @@ func Find(opts Options) (targets []Target, warnings []error, err error) {
 	return targets, warnings, nil
 }
 
-// Watcher finds targets in processes that start after Find ran. Each file is
-// inspected once, however many processes use it.
+// Watcher finds targets in processes that start after Find ran.
 type Watcher struct {
-	proc string
-	// perProcess makes it return every target a process can use, not only
-	// those in files it hadn't seen: probes attached per process are needed
-	// by each.
+	proc       string
 	perProcess bool
+	// IsAttached checks current global probe ownership. Set before concurrent use.
+	// Inspection alone is never evidence that attachment succeeded.
+	IsAttached func(dev, ino uint64, lib Library) bool
 	mu         sync.Mutex
-	// What each file inspected has. A file whose targets were returned to
-	// be attached to for every process is kept in attached, so that it's
-	// never returned again, which would attach to it twice; there are only
-	// as many as there are probes. The others, most executables, with
-	// nothing to attach to, and all files per process, where their
-	// targets are returned for each process anyway, are kept in seen, the
-	// most recently used of them: forgetting one only costs inspecting it
-	// again.
-	attached map[fileID][]Target
-	seen     *lru[fileID, []Target]
+	seen       *lru[fileID, []Target]
 	// Root filesystems whose library directories were looked in, besides
 	// our own (ownRoot). Forgetting one means looking again: the files in
 	// them are known.
 	roots   *lru[fileID, bool]
 	ownRoot fileID
-	// Which files import OpenSSL's QUIC, and, not per process, the
-	// libcrypto files whose OpenSSLQUIC targets were returned, which are
-	// returned once (they're as many as there are probes).
-	quic         *quicUsers
-	quicReturned map[fileID]bool
+	quic    *quicUsers
 	// noQUIC leaves out OpenSSLQUIC targets (see SkipOpenSSLQUIC).
 	noQUIC bool
 }
 
-// maxSeen bounds the files and root filesystems a Watcher remembers, in
-// addition to those attached to (see Watcher.attached): it's told of every
-// program that runs.
+// maxSeen bounds all inspection results, including files with targets.
 const maxSeen = 4096
 
-// NewWatcher returns a Watcher that skips the files of known, which are
-// already attached to, and our own root's library directories, whose
-// libraries Find returned. With perProcess, it returns targets for each
-// process, the files of known included.
+// NewWatcher seeds the inspection cache from Find. Per-process probes
+// need every applicable target, even when another process uses the file.
 func NewWatcher(known []Target, perProcess bool) *Watcher {
 	w := newWatcher("/proc", perProcess)
 	for _, t := range known {
 		if id, err := idOf(t.Path); err == nil {
-			found, _ := w.lookup(id)
-			w.remember(id, append(found, t))
-			if t.Library == OpenSSLQUIC && !perProcess {
-				w.quicReturned[id] = true
-			}
+			found, _ := w.seen.get(id)
+			w.seen.put(id, append(found, t))
 		}
 	}
 	if id, err := dirID("/"); err == nil {
@@ -337,9 +316,9 @@ func NewWatcher(known []Target, perProcess bool) *Watcher {
 }
 
 func newWatcher(proc string, perProcess bool) *Watcher {
-	return &Watcher{proc: proc, perProcess: perProcess, attached: map[fileID][]Target{},
+	return &Watcher{proc: proc, perProcess: perProcess,
 		seen: newLRU[fileID, []Target](maxSeen), roots: newLRU[fileID, bool](maxSeen),
-		quic: newQUICUsers(), quicReturned: map[fileID]bool{}}
+		quic: newQUICUsers()}
 }
 
 // SkipOpenSSLQUIC makes the Watcher leave out OpenSSLQUIC targets, and not
@@ -348,24 +327,8 @@ func newWatcher(proc string, perProcess bool) *Watcher {
 // the Watcher is used.
 func (w *Watcher) SkipOpenSSLQUIC() { w.noQUIC = true }
 
-// lookup returns what a file inspected before has. w.mu must be held, or
-// w not yet shared.
-func (w *Watcher) lookup(id fileID) ([]Target, bool) {
-	if found, ok := w.attached[id]; ok {
-		return found, true
-	}
-	return w.seen.get(id)
-}
-
-// remember records what a file has. w.mu must be held, or w not yet shared.
-func (w *Watcher) remember(id fileID, found []Target) {
-	// An OpenSSLQUIC target is returned once at most (quicReturned), and
-	// maybe never: libcrypto alone is kept as most files are.
-	if !w.perProcess && slices.ContainsFunc(found, func(t Target) bool { return t.Problem == nil && t.Library != OpenSSLQUIC }) {
-		w.attached[id] = found
-		return
-	}
-	w.seen.put(id, found)
+func (w *Watcher) attached(id fileID, lib Library) bool {
+	return !w.perProcess && w.IsAttached != nil && w.IsAttached(id.dev, id.ino, lib)
 }
 
 // knownRoot reports whether a root filesystem's library directories were
@@ -397,15 +360,19 @@ func (w *Watcher) Known(pid int) bool {
 		return false // it may load libraries from anywhere
 	}
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if _, seen := w.lookup(exe); !seen {
+	found, seen := w.seen.get(exe)
+	_, known := w.roots.get(root)
+	w.mu.Unlock()
+	if !seen || (root != w.ownRoot && !known) {
 		return false
 	}
-	if root == w.ownRoot {
-		return true
+	// An inspection may have succeeded even if attaching failed.
+	for _, t := range found {
+		if t.Problem == nil && t.Library != OpenSSLQUIC && !w.attached(exe, t.Library) {
+			return false
+		}
 	}
-	_, known := w.roots.get(root)
-	return known
+	return true
 }
 
 // Root returns the targets among the TLS libraries in the usual library
@@ -620,15 +587,16 @@ func findLibrary(root, name string, dirs []string) string {
 	return ""
 }
 
-// inspect returns the targets in a file at path, with note added to theirs,
-// unless it was seen before; per process, those it had then. OpenSSLQUIC
-// targets are left out: they depend on the process (see quicTargets).
+// inspect returns the targets without live probes. OpenSSLQUIC depends on
+// the process and is handled separately by quicTargets.
 func (w *Watcher) inspect(path, note string) []Target {
-	_, found, seen, ok := w.examine(path)
-	if !ok || seen && !w.perProcess {
+	id, found, seen, ok := w.examine(path)
+	if !ok {
 		return nil
 	}
-	found = slices.DeleteFunc(found, func(t Target) bool { return t.Library == OpenSSLQUIC })
+	found = slices.DeleteFunc(found, func(t Target) bool {
+		return t.Library == OpenSSLQUIC || (seen && !w.perProcess && t.Problem != nil) || w.attached(id, t.Library)
+	})
 	for i := range found {
 		found[i].Note = joinNotes(found[i].Note, note)
 	}
@@ -644,7 +612,7 @@ func (w *Watcher) examine(path string) (id fileID, found []Target, seen, ok bool
 		return id, nil, false, false
 	}
 	w.mu.Lock()
-	found, seen = w.lookup(id)
+	found, seen = w.seen.get(id)
 	w.mu.Unlock()
 	if seen {
 		// The same file, but reached by this process's path: another's may
@@ -660,14 +628,14 @@ func (w *Watcher) examine(path string) (id fileID, found []Target, seen, ok bool
 		return id, nil, false, false // gone with the process, or not ours to see; maybe next time
 	}
 	w.mu.Lock()
-	w.remember(id, slices.Clone(found))
+	w.seen.put(id, slices.Clone(found))
 	w.mu.Unlock()
 	return id, found, false, true
 }
 
 // quicTargets returns the OpenSSLQUIC targets among the libcrypto files at
 // paths, of a process that uses OpenSSL's QUIC, with note added; not per
-// process, only those not returned before.
+// process, only those without live probes.
 func (w *Watcher) quicTargets(paths []string, note string) []Target {
 	var targets []Target
 	for _, path := range paths {
@@ -679,14 +647,8 @@ func (w *Watcher) quicTargets(paths []string, note string) []Target {
 			if t.Library != OpenSSLQUIC {
 				continue
 			}
-			if !w.perProcess {
-				w.mu.Lock()
-				returned := w.quicReturned[id]
-				w.quicReturned[id] = true
-				w.mu.Unlock()
-				if returned {
-					continue
-				}
+			if w.attached(id, t.Library) {
+				continue
 			}
 			t.Note = joinNotes(t.Note, note)
 			targets = append(targets, t)
@@ -705,9 +667,7 @@ func (w *Watcher) quicPending(path string) bool {
 	if !ok || !slices.ContainsFunc(found, func(t Target) bool { return t.Library == OpenSSLQUIC }) {
 		return false
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.perProcess || !w.quicReturned[id]
+	return !w.attached(id, OpenSSLQUIC)
 }
 
 // isLibcrypto reports whether a file name is libcrypto's, the only one
@@ -730,8 +690,8 @@ func dirID(path string) (fileID, error) {
 }
 
 // Process returns the targets among a process's executable and mapped TLS
-// libraries that haven't been seen before, or per process, all of them. Errors (typically, the process
-// has exited) are ignored.
+// libraries without live probes, or per process, all of them. Errors
+// (typically, the process has exited) are ignored.
 func (w *Watcher) Process(pid int) []Target {
 	files, err := processFiles(w.proc, pid)
 	if err != nil {

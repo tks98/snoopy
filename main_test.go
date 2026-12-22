@@ -338,7 +338,11 @@ func TestWatchExit(t *testing.T) {
 	}
 	exited := make(chan struct{})
 	start := time.Now()
-	go watchExit(t.Context(), cmd.Process.Pid, func() { close(exited) })
+	root, ok := processKey(cmd.Process.Pid)
+	if !ok {
+		t.Fatal("child exited before watching")
+	}
+	go watchFamily(t.Context(), root, map[procKey]bool{root: true}, func() { close(exited) })
 	go func() { _ = cmd.Wait() }()
 	select {
 	case <-exited:
@@ -354,7 +358,8 @@ func TestWatchExit(t *testing.T) {
 // --java --pid of a process that isn't a JVM says so, before looking for
 // the agent's jars.
 func TestJavaNotJVM(t *testing.T) {
-	_, err := startJava(t.Context(), config{java: true, pid: os.Getpid(), javaAgent: "/nonexistent"}, nil)
+	key, _ := processKey(os.Getpid())
+	_, err := startJava(t.Context(), config{java: true, pid: os.Getpid(), javaAgent: "/nonexistent"}, nil, key)
 	if err == nil || !strings.Contains(err.Error(), "isn't a HotSpot JVM") {
 		t.Errorf("got %v", err)
 	}
@@ -367,10 +372,18 @@ func TestJavaForgetExited(t *testing.T) {
 		t.Skip("no /proc")
 	}
 	gone := procKey{pid: self.pid, start: self.start + "0"} // an earlier process with the PID
-	l := &javaLoader{loaded: map[procKey]string{self: "a.jar", gone: "a.jar"},
+	lock, err := lockJVM(self.pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	l := &javaLoader{loaded: map[procKey]javaSession{self: {jar: "a.jar"}, gone: {jar: "a.jar", lock: lock}},
 		failing: map[procKey]time.Time{gone: time.Now()}, reported: map[procKey]bool{gone: true}}
 	l.forgetExited()
-	if len(l.loaded) != 1 || l.loaded[self] == "" || len(l.failing) != 0 || len(l.reported) != 0 {
+	if _, err := lock.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("the old process's lock was not closed: %v", err)
+	}
+	if len(l.loaded) != 1 || l.loaded[self].jar == "" || len(l.failing) != 0 || len(l.reported) != 0 {
 		t.Errorf("loaded %v, failing %v, reported %v", l.loaded, l.failing, l.reported)
 	}
 }

@@ -28,12 +28,23 @@ if [ ${#kernels[@]} -eq 0 ]; then
 fi
 for kernel in "${kernels[@]}"; do
 	# QEMU reads stdin with -nographic, so it gets /dev/null.
-	out=$(timeout 600 "${qemu[@]}" -m 1G -smp 1 -nographic -no-reboot -kernel "$kernel" \
-		-initrd "$tmp/initrd.gz" -append "console=$console panic=-1 quiet" < /dev/null 2>&1 || true)
-	if ! grep -a LOADCHECK <<< "$out" | cut -c1-300; then
-		echo "$kernel: no output" && tail -5 <<< "$out"
+	if ! timeout 600 "${qemu[@]}" -m 1G -smp 1 -nographic -no-reboot -kernel "$kernel" \
+		-initrd "$tmp/initrd.gz" -append "console=$console panic=-1 quiet" < /dev/null > "$tmp/log" 2>&1; then
+		echo "$kernel: QEMU failed or timed out" >&2
 		failed=1
 	fi
-	grep -aq FAILED <<< "$out" && failed=1
+	# The serial console uses CRLF. A banner or even both sets of
+	# results can precede a crash, so require the final acknowledgement.
+	tr -d '\r' < "$tmp/log" > "$tmp/console"
+	grep -a LOADCHECK "$tmp/console" | cut -c1-300 || true
+	for result in "kernel: 5 passed" "pidns: 5 passed" "complete"; do
+		if ! grep -aFxq "LOADCHECK $result" "$tmp/console"; then
+			echo "$kernel: missing LOADCHECK $result" >&2
+			failed=1
+		fi
+	done
+	if grep -aq FAILED "$tmp/console"; then
+		failed=1
+	fi
 done
 exit $failed

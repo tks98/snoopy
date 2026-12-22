@@ -714,7 +714,7 @@ func TestNeeded(t *testing.T) {
 }
 
 // Per process, a file's targets are returned for every process that uses it,
-// by that process's path; otherwise only the first time.
+// by its own path. Globally, suppress only targets with live probes.
 func TestWatcherPerProcess(t *testing.T) {
 	curl, err := exec.LookPath("curl")
 	if err != nil {
@@ -743,7 +743,18 @@ func TestWatcherPerProcess(t *testing.T) {
 	}
 	for _, perProcess := range []bool{false, true} {
 		w := newWatcher(proc, perProcess)
-		first, second := paths(w.Needed(7)), paths(w.Needed(8))
+		active := false
+		w.IsAttached = func(uint64, uint64, Library) bool { return active }
+		first := paths(w.Needed(7))
+		if retry := paths(w.Needed(7)); !slices.Equal(first, retry) {
+			t.Fatal("failed attach suppressed retry")
+		}
+		active = true
+		second := paths(w.Needed(8))
+		active = false
+		if retry := paths(w.Needed(7)); !slices.Equal(first, retry) {
+			t.Fatal("detached target suppressed")
+		}
 		if len(first) == 0 {
 			t.Fatal("no libssl found for curl")
 		}
@@ -918,6 +929,36 @@ func TestDeniedWarning(t *testing.T) {
 	} {
 		if got := deniedWarning(tc.denied, tc.root).Error(); got != tc.want {
 			t.Errorf("got  %q\nwant %q", got, tc.want)
+		}
+	}
+}
+
+func TestKnownNeedsLiveProbes(t *testing.T) {
+	proc := t.TempDir()
+	dir := filepath.Join(proc, "7")
+	if err := os.MkdirAll(filepath.Join(dir, "root"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "exe")
+	if err := os.WriteFile(path, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := idOf(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newWatcher(proc, false)
+	w.ownRoot, err = dirID(filepath.Join(dir, "root"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.seen.put(id, []Target{{Library: OpenSSL}})
+	for _, live := range []bool{false, true, false} {
+		w.IsAttached = func(dev, ino uint64, lib Library) bool {
+			return live && dev == id.dev && ino == id.ino && lib == OpenSSL
+		}
+		if got := w.Known(7); got != live {
+			t.Fatalf("Known = %v with live = %v", got, live)
 		}
 	}
 }

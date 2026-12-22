@@ -43,10 +43,10 @@ jobs:
           go-version-file: go.mod
       - name: Download
         id: fetch
-        run: echo "spec=$(.github/canary/fetch.sh ${{ matrix.program }} ${{ matrix.variant }} "$RUNNER_TEMP/program")" >> "$GITHUB_OUTPUT"
+        run: .github/canary/check.sh fetch spec .github/canary/fetch.sh ${{ matrix.program }} ${{ matrix.variant }} "$RUNNER_TEMP/program"
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: go test -count=1 -v -run TestBoringSSLBinaries ./internal/discover
+      - run: .github/canary/check.sh test TestBoringSSLBinaries go test -count=1 -v -run '^TestBoringSSLBinaries$' ./internal/discover
         env:
           SNOOPY_BORINGSSL_TEST: ${{ steps.fetch.outputs.spec }}
 
@@ -70,14 +70,16 @@ jobs:
           go-version-file: go.mod
       - name: Install Chrome
         id: chrome
-        run: echo "binary=$(sudo .github/canary/fetch.sh chrome-install ${{ matrix.variant }} "$RUNNER_TEMP/chrome")" >> "$GITHUB_OUTPUT"
+        run: .github/canary/check.sh fetch binary sudo .github/canary/fetch.sh chrome-install ${{ matrix.variant }} "$RUNNER_TEMP/chrome"
       - run: go test -c -tags integration -o internal/tracer/tracer.test ./internal/tracer
       - name: Run (as root)
         working-directory: internal/tracer
-        # Chrome loads a page from the test's own server; its own background
-        # traffic shows only as packet headers when a check fails (see
-        # AGENTS.md).
-        run: sudo env "PATH=$PATH" "HOME=$HOME" "SNOOPY_TEST_CHROME=${{ steps.chrome.outputs.binary }}" ./tracer.test -test.v -test.run '^TestChromeHTTP3$' -test.timeout 10m
+        env:
+          SNOOPY_TEST_CHROME: ${{ steps.chrome.outputs.binary }}
+        run: |
+          ../../.github/canary/check.sh test TestChromeHTTP3 \
+            sudo env "PATH=$PATH" "HOME=$HOME" "SNOOPY_TEST_CHROME=$SNOOPY_TEST_CHROME" \
+            ./tracer.test -test.v -test.run '^TestChromeHTTP3$' -test.timeout 10m
   freebl:
     name: freebl in Firefox ${{ matrix.variant }}
     strategy:
@@ -94,8 +96,8 @@ jobs:
           go-version-file: go.mod
       - name: Download
         id: fetch
-        run: echo "spec=$(.github/canary/fetch.sh firefox ${{ matrix.variant }} "$RUNNER_TEMP/firefox")" >> "$GITHUB_OUTPUT"
-      - run: go test -count=1 -v -run TestFreeblBinaries ./internal/discover
+        run: .github/canary/check.sh fetch spec .github/canary/fetch.sh firefox ${{ matrix.variant }} "$RUNNER_TEMP/firefox"
+      - run: .github/canary/check.sh test TestFreeblBinaries go test -count=1 -v -run '^TestFreeblBinaries$' ./internal/discover
         env:
           SNOOPY_FREEBL_TEST: ${{ steps.fetch.outputs.spec }}
 
@@ -115,7 +117,7 @@ jobs:
           go-version-file: go.mod
       - name: Make a Fedora root filesystem
         id: fedora
-        run: echo "root=$(sudo .github/canary/fetch.sh fedora "$RUNNER_TEMP/fedora")" >> "$GITHUB_OUTPUT"
+        run: .github/canary/check.sh fetch root sudo .github/canary/fetch.sh fedora "$RUNNER_TEMP/fedora"
       # The test's HTTP/3 server is the quinn test program. Built here, the
       # test's own cargo build, as root, has nothing left to do.
       - name: Build the test server
@@ -123,9 +125,12 @@ jobs:
       - run: go test -c -tags integration -o internal/tracer/tracer.test ./internal/tracer
       - name: Run (as root)
         working-directory: internal/tracer
-        # curl only talks to the test's own server, so the output is safe to
-        # show (see AGENTS.md).
-        run: sudo env "PATH=$PATH" "HOME=$HOME" "SNOOPY_TEST_CURL_HTTP3=${{ steps.fedora.outputs.root }}" ./tracer.test -test.v -test.run TestCurlHTTP3 -test.timeout 15m
+        env:
+          SNOOPY_TEST_CURL_HTTP3: ${{ steps.fedora.outputs.root }}
+        run: |
+          ../../.github/canary/check.sh test TestCurlHTTP3 \
+            sudo env "PATH=$PATH" "HOME=$HOME" "SNOOPY_TEST_CURL_HTTP3=$SNOOPY_TEST_CURL_HTTP3" \
+            ./tracer.test -test.v -test.run '^TestCurlHTTP3$' -test.timeout 15m
   openssl-quic:
     name: curl's HTTP/3 through OpenSSL's QUIC, on Debian (${{ matrix.runner }})
     strategy:
@@ -142,10 +147,13 @@ jobs:
           go-version-file: go.mod
       - name: Make a Debian root filesystem
         id: debian
-        run: echo "root=$(sudo .github/canary/fetch.sh debian "$RUNNER_TEMP/debian")" >> "$GITHUB_OUTPUT"
+        run: .github/canary/check.sh fetch root sudo .github/canary/fetch.sh debian "$RUNNER_TEMP/debian"
       - run: go test -c -tags integration -o internal/tracer/tracer.test ./internal/tracer
       - name: Run (as root)
         working-directory: internal/tracer
-        # curl only talks to the test's own server, so the output is safe to
-        # show (see AGENTS.md).
-        run: sudo env "PATH=$PATH" "HOME=$HOME" "SNOOPY_TEST_OPENSSL_QUIC=${{ steps.debian.outputs.root }}" ./tracer.test -test.v -test.run '^TestOpenSSLQUIC$' -test.timeout 15m
+        env:
+          SNOOPY_TEST_OPENSSL_QUIC: ${{ steps.debian.outputs.root }}
+        run: |
+          ../../.github/canary/check.sh test TestOpenSSLQUIC \
+            sudo env "PATH=$PATH" "HOME=$HOME" "SNOOPY_TEST_OPENSSL_QUIC=$SNOOPY_TEST_OPENSSL_QUIC" \
+            ./tracer.test -test.v -test.run '^TestOpenSSLQUIC$' -test.timeout 15m

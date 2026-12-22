@@ -113,8 +113,10 @@ func (t *Text) Print(ev *tracer.Event) error {
 	}
 	switch {
 	case t.opts.Hex:
-		if len(ev.Data) > 0 {
-			b.WriteString(hexdump(ev.Data) + "\n")
+		if len(dc.data) > 0 {
+			b.WriteString(hexdump(dc.data) + "\n")
+		} else if len(ev.Data) > 0 {
+			fmt.Fprintln(&b, t.dim("[raw bytes omitted by HTTP filter]"))
 		}
 	case dc.isQUIC && !dc.notQUIC:
 		t.writeQUIC(&b, dc.quic)

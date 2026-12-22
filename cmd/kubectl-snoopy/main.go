@@ -10,6 +10,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/url"
@@ -26,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
@@ -153,7 +155,7 @@ func newCommand(o *options) *cobra.Command {
 	f.IntVar(&o.maxNodes, "max-nodes", 10, "the most nodes to run snoopy pods on")
 	f.StringVar(&o.debugNS, "debug-namespace", "", "namespace for the snoopy pod (default: the target pod's)")
 	f.StringVar(&o.image, "image", "", "snoopy's image (default: "+defaultImage+", this plugin's version)")
-	f.DurationVar(&o.deadline, "max-duration", 4*time.Hour, "how long the snoopy pod may run, should the plugin be killed")
+	f.DurationVar(&o.deadline, "max-duration", 4*time.Hour, "time limit per snoopy pod and for the whole run with --count or --duration")
 	f.BoolVar(&o.keep, "keep", false, "leave the snoopy pods, and snoopy running in them, when done (--cleanup deletes them)")
 	f.BoolVar(&o.noFollow, "no-follow", false, "don't trace pods that start, or containers that restart, after it did")
 	f.BoolVar(&o.cleanup, "cleanup", false, "delete snoopy pods left behind (in --namespace, or all)")
@@ -197,7 +199,7 @@ func (o *options) passed() []string {
 			args = append(args, f.flag, v)
 		}
 	}
-	if o.count > 0 {
+	if o.count != 0 {
 		args = append(args, "--count", fmt.Sprint(o.count))
 	}
 	return args
@@ -221,6 +223,18 @@ func (o *options) logf(format string, a ...any) {
 }
 
 func (o *options) run(ctx context.Context, target string, rest []string) error {
+	args := append(o.passed(), rest...)
+	mode, err := parseMode(args)
+	if err != nil {
+		return err
+	}
+	// A finite run must also end if pod startup or the remote stream stalls.
+	// Keep --duration as the actual tracing interval on each node.
+	if mode.finite && o.deadline > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, o.deadline)
+		defer cancel()
+	}
 	cfg, cs, ns, err := o.clients()
 	if err != nil {
 		return explainAPI(err)
@@ -253,13 +267,12 @@ func (o *options) run(ctx context.Context, target string, rest []string) error {
 		_, name, _ = strings.Cut(target, "/")
 		name = cmp.Or(name, "selected")
 	}
-	args := append(o.passed(), rest...)
-	// Following new pods, unless told not to, or --count makes each snoopy
-	// pod stop by itself.
-	follow := !o.noFollow && o.count == 0 && !slices.Contains(rest, "--count")
+	// When each snoopy finishes by itself, waiting for future pods would
+	// leave the plugin running after the last stream closed.
+	follow := !o.noFollow && !mode.finite
 	// A HAR or pcap file on stdout is one snoopy's, whole: two would make
 	// neither readable.
-	if flag := fileToStdout(rest); flag != "" {
+	if flag := mode.file; flag != "" {
 		if len(nodes) > 1 {
 			return fmt.Errorf("%s run on %d nodes, which would take a snoopy pod on each, but %s - is one snoopy's file; "+
 				"trace the pods of one node at a time (or write --json, which merges)", what, len(nodes), flag)
@@ -270,9 +283,8 @@ func (o *options) run(ctx context.Context, target string, rest []string) error {
 		}
 	}
 
-	blocks := !o.brief && !o.json && !slices.Contains(rest, "--brief") && !slices.Contains(rest, "--json")
 	r := &runner{o: o, cfg: cfg, cs: cs, ns: ns, debugNS: debugNS, image: image, name: name, what: what, args: args,
-		multi: len(nodes) > 1 || follow, out: newMerger(o.streams.Out, blocks), errOut: newMerger(o.streams.ErrOut, false),
+		following: follow, multi: len(nodes) > 1 || follow, out: newMerger(o.streams.Out, !mode.lines), errOut: newMerger(o.streams.ErrOut, false),
 		owner: map[string]*session{}, podOf: map[string]string{}, maxSessions: o.maxNodes}
 
 	// Ctrl-C stops following and deletes the snoopy pods, which stops
@@ -285,6 +297,8 @@ func (o *options) run(ctx context.Context, target string, rest []string) error {
 	defer r.removeAll()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	r.cancel = cancel
+	r.out.cancel, r.errOut.cancel = cancel, cancel
 	followCtx, stopFollowing := context.WithCancel(ctx)
 	defer stopFollowing()
 	go func() {
@@ -313,6 +327,8 @@ func (o *options) run(ctx context.Context, target string, rest []string) error {
 			break
 		}
 		if err := r.start(ctx, n); err != nil {
+			cancel()
+			r.wg.Wait()
 			return err
 		}
 	}
@@ -329,28 +345,58 @@ func (o *options) run(ctx context.Context, target string, rest []string) error {
 	if r.failed > 0 {
 		return errReported
 	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("waiting for snoopy pods: %w", ctx.Err())
+	}
 	return nil
 }
 
 // errReported is returned when what went wrong has been said already.
 var errReported = errors.New("failed")
 
-// fileToStdout returns the flag among snoopy's arguments that writes a
-// file to stdout (--har - or --pcap -), or "".
-func fileToStdout(args []string) string {
-	for i, a := range args {
-		if a == "--" {
-			break
-		}
-		flag, value, ok := strings.Cut(a, "=")
-		if !ok && i+1 < len(args) {
-			value = args[i+1]
-		}
-		if f := "--" + strings.TrimLeft(flag, "-"); (f == "--har" || f == "--pcap") && value == "-" {
-			return f
-		}
+// outputMode is the part of snoopy's command line that decides how the
+// plugin merges output and when it should stop.
+type outputMode struct {
+	lines, finite bool
+	file          string // the flag that writes a whole file to stdout
+}
+
+func parseMode(args []string) (outputMode, error) {
+	var mode outputMode
+	fs := flag.NewFlagSet("snoopy", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	brief := fs.Bool("brief", false, "")
+	json := fs.Bool("json", false, "")
+	requests := fs.Bool("requests", false, "")
+	count := fs.Int("count", 0, "")
+	duration := fs.Duration("duration", 0, "")
+	version := fs.Bool("version", false, "")
+	help := fs.Bool("help", false, "")
+	shortHelp := fs.Bool("h", false, "")
+	har := fs.String("har", "", "")
+	pcap := fs.String("pcap", "", "")
+	// Consume values even when they look like flags, such as --grep --count.
+	for _, name := range []string{"pid", "comm", "container", "method", "path", "status", "host", "port", "lib", "max-size", "buffer-size", "grep", "proto", "java-agent"} {
+		fs.String(name, "", "")
 	}
-	return ""
+	for _, name := range []string{"no-scan", "full", "hex", "quiet", "redact", "no-color", "verbose", "java"} {
+		fs.Bool(name, false, "")
+	}
+	if err := fs.Parse(args); err != nil {
+		return mode, err
+	}
+	if *count < 0 || *duration < 0 {
+		return mode, errors.New("--count and --duration can't be negative")
+	}
+	mode.lines = *brief || *json || *requests
+	mode.finite = *count > 0 || *duration > 0 || *version || *help || *shortHelp
+	switch {
+	case *har == "-":
+		mode.file = "--har"
+	case *pcap == "-":
+		mode.file = "--pcap"
+	}
+	return mode, nil
 }
 
 // explainAPI adds a hint to an error talking to the cluster, when it's one
@@ -382,6 +428,7 @@ type session struct {
 	o        *options
 	node     string
 	ns, name string
+	uid      types.UID
 	command  []string        // snoopy's, run in the pod
 	ids      map[string]bool // the containers it traces that are still there; guarded by the runner's mu
 	mu       sync.Mutex
@@ -411,7 +458,8 @@ func (s *session) remove(cs kubernetes.Interface) {
 	defer close(removed)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := cs.CoreV1().Pods(s.ns).Delete(ctx, s.name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &s.uid}}
+	if err := cs.CoreV1().Pods(s.ns).Delete(ctx, s.name, opts); err != nil && !apierrors.IsNotFound(err) {
 		s.o.logf("couldn't delete pod %s/%s: %v (kubectl snoopy --cleanup deletes it)", s.ns, s.name, err)
 	}
 }
@@ -432,7 +480,10 @@ func (s *session) run(ctx context.Context, cfg *rest.Config, cs kubernetes.Inter
 	case err != nil:
 		return fmt.Errorf("node %s: %w", s.node, err)
 	case !running:
-		return s.ended(ctx, cs)
+		if err := s.ended(ctx, cs); err != nil {
+			return err
+		}
+		return fmt.Errorf("node %s: snoopy pod %s/%s ended before startup", s.node, s.ns, s.name)
 	}
 	err = execSnoopy(ctx, cfg, cs, s.ns, s.name, s.command, stdout, stderr)
 	var exit utilexec.ExitError

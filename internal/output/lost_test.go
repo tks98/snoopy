@@ -32,7 +32,11 @@ func TestHTTP2LostCall(t *testing.T) {
 	server := newHTTP2Writer(false)
 	server.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: 1, BlockFragment: server.block(":status", "200"), EndHeaders: true})
 	headersEnd := server.buf.Len()
-	server.fr.WriteData(1, true, bytes.Repeat([]byte("x"), 50))
+	payload := bytes.Repeat([]byte("x"), 50)
+	// At offset ten these bytes look like an invalid PING. A type
+	// unknown to the decoder would be a skippable extension instead.
+	payload[13] = 6
+	server.fr.WriteData(1, true, payload)
 	b := server.buf.Bytes()
 	call := func(data []byte, size int) *tracer.Event {
 		return &tracer.Event{PID: 7, ConnID: 0x1000, Function: tracer.FuncSSLRead, Size: uint32(size), Data: data}
@@ -47,7 +51,7 @@ func TestHTTP2LostCall(t *testing.T) {
 		// in a call that was lost; the rest of the payload is taken for a
 		// frame header.
 		dc := d.decode(call(b[headersEnd+19:], len(b)-headersEnd-19))
-		want := http2Stopped + "invalid frame header 787878787878787878"
+		want := http2Stopped + "invalid frame header 787878067878787878"
 		if lost > 0 {
 			want += lostNote
 		}

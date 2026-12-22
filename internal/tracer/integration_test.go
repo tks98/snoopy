@@ -2461,7 +2461,7 @@ func TestJSSE(t *testing.T) {
 		nonce := session(t, p)
 		p.exec(t)
 		load(t, p, options(nonce))
-		load(t, p, "disable")
+		load(t, p, fmt.Sprintf("disable,nonce=%d", nonce))
 		// The agent was running, its first frame seen, before it stopped.
 		for deadline := time.Now().Add(10 * time.Second); !tr.JavaReady(p.pid()); time.Sleep(50 * time.Millisecond) {
 			if time.Now().After(deadline) {

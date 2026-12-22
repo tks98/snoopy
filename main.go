@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"runtime/debug"
 	"slices"
@@ -308,6 +309,13 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 		}
 		c.grepRe = re
 	}
+	if c.pcap != "" && c.har != "" && c.pcap != "-" && c.har != "-" {
+		a, errA := filepath.Abs(c.pcap)
+		b, errB := filepath.Abs(c.har)
+		if errA == nil && errB == nil && a == b {
+			return c, errors.New("--pcap and --har need different output files")
+		}
+	}
 	if c.pcap == "-" && c.har == "-" {
 		return c, errors.New("--pcap - and --har - can't both write to stdout")
 	}
@@ -555,7 +563,7 @@ func logf(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, "snoopy: "+format+"\n", a...)
 }
 
-func run(cfg config) error {
+func run(cfg config) (result error) {
 	// Until tracing starts, Ctrl-C exits at once, as Go's default would.
 	// Asked for here, since a program started with SIGINT ignored (a
 	// script's background job) keeps ignoring it until it asks, and it used
@@ -570,10 +578,15 @@ func run(cfg config) error {
 	if err != nil {
 		return err
 	}
+	var root procKey
+	var family map[procKey]bool
 	if cfg.pid != 0 {
-		if _, ok := processKey(cfg.pid); !ok {
+		var ok bool
+		if root, ok = processKey(cfg.pid); !ok {
 			return fmt.Errorf("no process %d", cfg.pid)
 		}
+		family = map[procKey]bool{root: true}
+		rememberChildren(root, family)
 	}
 	// Loading the BPF program comes first: without root, its error is the
 	// one to see.
@@ -592,8 +605,8 @@ func run(cfg config) error {
 	if err != nil {
 		return err
 	}
-	closePrinters = sync.OnceFunc(closePrinters)
-	defer closePrinters()
+	closePrinters = sync.OnceValue(closePrinters)
+	defer func() { result = errors.Join(result, closePrinters()) }()
 
 	discover.Progress = func(msg string) { logf("%s", msg) }
 	targets, warnings, err := discover.Find(discover.Options{PID: cfg.pid, Comm: cfg.comm, Extra: cfg.libs, NoScan: cfg.noScan})
@@ -628,7 +641,7 @@ func run(cfg config) error {
 			}
 			// Traced even if nothing is attached for it yet, so that the
 			// libraries it loads later are told of.
-			if err := t.TracePID(uint32(pid)); err != nil {
+			if err := t.RegistrationWarning(t.TracePID(uint32(pid))); err != nil {
 				logf("warning: %v", err)
 			}
 			// What it has, then what it may load.
@@ -661,8 +674,12 @@ func run(cfg config) error {
 		logf("warning: socket addresses will be missing for C libraries: %v", err)
 	}
 	if cfg.pid != 0 {
-		for _, pid := range discover.Descendants(cfg.pid)[1:] {
-			if err := t.TracePID(uint32(pid)); err != nil {
+		rememberChildren(root, family)
+		for child := range family {
+			if child == root || !child.alive() {
+				continue
+			}
+			if err := t.RegistrationWarning(t.TracePID(uint32(child.pid))); err != nil {
 				logf("warning: %v", err)
 			}
 		}
@@ -682,7 +699,10 @@ func run(cfg config) error {
 				if t.PerProcess() && err == nil && reported[key] && !cfg.verbose {
 					return
 				}
-				if reportAttach(cfg, target, funcs, err, false) {
+				if reportAttach(cfg, target, funcs, err, false) && t.PerProcess() {
+					if len(reported) >= 4096 {
+						clear(reported)
+					}
 					reported[key] = true
 				}
 			})
@@ -709,7 +729,7 @@ func run(cfg config) error {
 	}
 	stopJava := func() {}
 	if cfg.java {
-		s, err := startJava(ctx, cfg, t)
+		s, err := startJava(ctx, cfg, t, root)
 		if err != nil {
 			return err
 		}
@@ -721,11 +741,11 @@ func run(cfg config) error {
 	lost := newLostReporter(t.LostEvents, logf, lostHint(cfg))
 	go lost.watch(ctx)
 	if cfg.pid != 0 {
-		go watchExit(ctx, cfg.pid, stop)
+		go watchFamily(ctx, root, family, stop)
 		if !t.ResolvesAddresses() {
 			// Without BTF, the BPF program can't tell a process's parents, so
 			// processes that fork without executing a program are found here.
-			go followChildren(ctx, t, cfg.pid)
+			go followChildren(ctx, t, root)
 		}
 	}
 
@@ -765,11 +785,7 @@ func run(cfg config) error {
 				ev.Local, ev.Remote = local, remote
 			}
 		}
-		done, err := events.handle(ev)
-		if err != nil {
-			logf("error: write output: %v", err)
-		}
-		if done {
+		if events.consume(ev) {
 			stop()
 		}
 	})
@@ -786,9 +802,9 @@ func run(cfg config) error {
 
 	logf("%s", events.summary(printers))
 	lost.final()
-	closePrinters()
+	_ = closePrinters() // the deferred call returns the same error
 	stopJava()
-	return err
+	return errors.Join(err, events.writeErr)
 }
 
 // exitOnSignalUntil makes SIGINT and SIGTERM exit at once, with the shell's
@@ -882,7 +898,8 @@ type pipeline struct {
 	filters string
 	// noAddr is how many calls --host and --port left out because their
 	// peers' addresses weren't known.
-	noAddr int
+	noAddr   int
+	writeErr error
 }
 
 func newPipeline(filter addrFilter, printers []output.Printer, count int) *pipeline {
@@ -890,12 +907,27 @@ func newPipeline(filter addrFilter, printers []output.Printer, count int) *pipel
 	for _, pr := range printers {
 		if r, ok := pr.(*output.Requests); ok {
 			p.requests = r
+			r.SetLimit(count)
 		}
 	}
 	if filter.active() {
 		p.peers = output.NewBrief(io.Discard, output.Options{})
 	}
 	return p
+}
+
+// consume saves the first error through cancellation. Run may still
+// deliver pending calls while it drains its queues.
+func (p *pipeline) consume(ev *tracer.Event) bool {
+	if p.writeErr != nil {
+		return true
+	}
+	done, err := p.handle(ev)
+	if err != nil {
+		p.writeErr = fmt.Errorf("write output: %w", err)
+		return true
+	}
+	return done
 }
 
 // handle passes an event on, and reports whether snoopy is done: with
@@ -988,31 +1020,36 @@ func (p *pipeline) summary(printers []output.Printer) string {
 	return summary
 }
 
-// watchExit calls exited once process pid, and those it started that were
-// seen, have exited: there's nothing left to trace.
-func watchExit(ctx context.Context, pid int, exited func()) {
-	key, ok := processKey(pid)
-	if !ok {
+// rememberChildren takes the root's original identity through startup.
+// A later process with the same PID is never part of this family.
+func rememberChildren(root procKey, family map[procKey]bool) {
+	if !root.alive() {
 		return
 	}
-	alive := map[procKey]bool{key: true}
+	children := discover.Descendants(root.pid)
+	if !root.alive() {
+		return
+	}
+	for _, pid := range children[1:] {
+		if k, ok := processKey(pid); ok {
+			family[k] = true
+		}
+	}
+}
+
+// watchFamily stops when all the processes seen since startup have exited.
+func watchFamily(ctx context.Context, root procKey, alive map[procKey]bool, exited func()) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		if key.alive() {
-			for _, child := range discover.Descendants(pid)[1:] {
-				if k, ok := processKey(child); ok {
-					alive[k] = true
-				}
-			}
-		}
+		rememberChildren(root, alive)
 		for k := range alive {
 			if !k.alive() {
 				delete(alive, k)
 			}
 		}
 		if len(alive) == 0 {
-			logf("process %d and those it started have exited", pid)
+			logf("process %d and those it started have exited", root.pid)
 			exited()
 			return
 		}
@@ -1183,7 +1220,7 @@ func acceptProcess(cfg config, t *tracer.Tracer) func(pid int) bool {
 			if !discover.IsDescendant(pid, cfg.pid) {
 				return false
 			}
-			if err := t.TracePID(uint32(pid)); err != nil {
+			if err := t.RegistrationWarning(t.TracePID(uint32(pid))); err != nil {
 				logf("warning: %v", err)
 			}
 		}
@@ -1227,29 +1264,73 @@ func holdProcess(cfg config) func(pid int) bool {
 
 // followChildren adds the processes that pid starts to those traced, as it
 // finds them in /proc.
-func followChildren(ctx context.Context, t *tracer.Tracer, pid int) {
+func followChildren(ctx context.Context, t *tracer.Tracer, root procKey) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	traced := map[int]bool{}
+	traced := map[procKey]bool{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			for _, child := range discover.Descendants(pid) {
-				// One that failed, e.g. with the map full, is tried again.
-				if !traced[child] && t.TracePID(uint32(child)) == nil {
-					traced[child] = true
-				}
+			if !root.alive() {
+				return
 			}
+			children := map[procKey]bool{}
+			rememberChildren(root, children)
+			traced = registeredChildren(children, traced, func(pid uint32) error {
+				err := t.TracePID(pid)
+				if warning := t.RegistrationWarning(err); warning != nil {
+					logf("warning: %v", warning)
+				}
+				return err
+			})
 		}
 	}
+}
+
+// Forget exited children and retry failed updates on the next poll.
+func registeredChildren(children, previous map[procKey]bool, register func(uint32) error) map[procKey]bool {
+	for child := range children {
+		if !previous[child] && register(uint32(child.pid)) != nil {
+			delete(children, child)
+		}
+	}
+	return children
+}
+
+// privatePcap replaces regular files with a fresh private inode. In
+// particular, never truncate or chmod the target of a symlink as root.
+func privatePcap(path string) (*os.File, error) {
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("--pcap: %s is not a regular file (use --pcap - to stream)", path)
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".snoopy-pcap-*")
+	if err != nil {
+		return nil, err
+	}
+	if err := errors.Join(output.GiveToSudoUser(f), os.Rename(f.Name(), path)); err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return nil, err
+	}
+	return f, nil
+}
+
+func closeOutputs(closers []func() error) error {
+	var errs []error
+	for _, closeOutput := range closers {
+		if err := closeOutput(); err != nil {
+			errs = append(errs, fmt.Errorf("close output: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // openPrinters sets up the requested outputs and returns a function that
 // flushes and closes them. lost is Tracer.LostEvents, which the decoders
 // read when they stop, to say that lost calls may be why.
-func openPrinters(cfg config, lost func() (uint64, error)) ([]output.Printer, func(), error) {
+func openPrinters(cfg config, lost func() (uint64, error)) ([]output.Printer, func() error, error) {
 	var printers []output.Printer
 	var closers []func() error
 	stdoutUsed := false
@@ -1259,7 +1340,7 @@ func openPrinters(cfg config, lost func() (uint64, error)) ([]output.Printer, fu
 		if cfg.pcap == "-" {
 			stdoutUsed = true
 		} else {
-			f, err := os.Create(cfg.pcap)
+			f, err := privatePcap(cfg.pcap)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1268,10 +1349,16 @@ func openPrinters(cfg config, lost func() (uint64, error)) ([]output.Printer, fu
 		}
 		p, err := output.NewPcap(w)
 		if err != nil {
-			return nil, nil, fmt.Errorf("write pcap: %w", err)
+			return nil, nil, errors.Join(fmt.Errorf("write pcap: %w", err), closeOutputs(closers))
 		}
 		printers = append(printers, p)
-		closers = append([]func() error{p.Close}, closers...) // flush before closing the file
+		closePcap := func() error {
+			if n := p.EndpointReuses(); n > 0 {
+				logf("--pcap: inferred %d new connections from changed TLS handles at reused endpoints", n)
+			}
+			return p.Close()
+		}
+		closers = append([]func() error{closePcap}, closers...) // flush before closing the file
 	}
 
 	if cfg.har == "-" {
@@ -1285,7 +1372,7 @@ func openPrinters(cfg config, lost func() (uint64, error)) ([]output.Printer, fu
 		// that crashes or is killed, doesn't lose it.
 		h := output.NewHAR(nil, versionString(), output.Options{Redact: cfg.redact, Filter: cfg.filter})
 		if err := h.WriteFile(cfg.har); err != nil {
-			return nil, nil, fmt.Errorf("--har: %w", err)
+			return nil, nil, errors.Join(fmt.Errorf("--har: %w", err), closeOutputs(closers))
 		}
 		printers = append(printers, h)
 		stop := writeHARPeriodically(h, cfg.har)
@@ -1311,13 +1398,7 @@ func openPrinters(cfg config, lost func() (uint64, error)) ([]output.Printer, fu
 		}
 	}
 
-	return printers, func() {
-		for _, c := range closers {
-			if err := c(); err != nil {
-				logf("error: %v", err)
-			}
-		}
-	}, nil
+	return printers, func() error { return closeOutputs(closers) }, nil
 }
 
 // quicSeen is the processes snoopy captured QUIC packets from.

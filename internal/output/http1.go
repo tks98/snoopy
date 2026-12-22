@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tks98/snoopy/v2/internal/tracer"
 )
@@ -60,22 +61,33 @@ const (
 )
 
 type http1Dir struct {
-	state int
-	head  []byte // a header block so far
-	left  int64  // body or chunk bytes still to come
-	chunk int
-	line  []byte // a chunk-size or trailer line so far
-	body  *bodyDecoder
-	info  bodyInfo   // of the body being read
-	sse   *sseStream // for a text/event-stream body
+	state   int
+	head    []byte    // a header block so far
+	started time.Time // the call in which this header block began
+	left    int64     // body or chunk bytes still to come
+	chunk   int
+	line    []byte // a chunk-size or trailer line so far
+	body    *bodyDecoder
+	info    bodyInfo   // of the body being read
+	sse     *sseStream // for a text/event-stream body
 }
 
 // http1Segment is a part of an event's data: a start line and headers, or
 // bytes of a body as sent (chunked framing included) with what they decoded
 // to.
 type http1Segment struct {
-	msg    *httpMessage
-	raw    []byte
+	msg *httpMessage
+	// A continuation is shown as raw bytes, but pairing and filtering
+	// need the whole header block, once, when it is complete.
+	assembled *httpMessage
+	// cut is set if msg's header block is all there will be of it: the rest
+	// wasn't captured, or is too long to follow.
+	cut     bool
+	started time.Time
+	raw     []byte
+	// begun is the start of a header block that goes on in later calls, as
+	// sent, for masking what follows it.
+	begun  []byte
 	inBody bool // raw is (part of) a message body
 	// payload is the body's bytes among raw: raw without chunked framing.
 	payload []byte
@@ -99,6 +111,13 @@ type http1Segment struct {
 	lateRequest bool
 }
 
+func (s http1Segment) message() *httpMessage {
+	if s.msg != nil && (s.msg.complete || s.cut) {
+		return s.msg
+	}
+	return s.assembled
+}
+
 const (
 	maxHTTP1Conns = 4096
 	maxHTTP1Head  = 64 << 10
@@ -116,7 +135,7 @@ func (c *http1Conns) process(ev *tracer.Event) []http1Segment {
 	key := http2Key{ev.PID, connOf(ev)}
 	conn := c.conns[key]
 	if conn == nil {
-		if !startsHTTP1(ev.Data) {
+		if !startsHTTP1(ev.Data) && !startLinePrefix(ev.Data) {
 			return nil
 		}
 		if len(c.conns) >= maxHTTP1Conns {
@@ -128,11 +147,16 @@ func (c *http1Conns) process(ev *tracer.Event) []http1Segment {
 	c.clock++
 	conn.lastUsed = c.clock
 	d := &conn.dirs[ev.Function.Direction()]
-	segs := conn.add(d, ev.Data, c.pool)
+	segs := conn.add(d, ev.Data, ev.Time, c.pool)
 	if missing := int(ev.Size) - len(ev.Data); missing > 0 {
 		if d.state == h1WS {
 			segs = conn.ws.lose(ev.Function.Direction(), segs, missing, missingWhy(ev))
-		} else if dec := d.lose(missing, missingWhy(ev)); dec != nil {
+			return segs
+		}
+		if d.state == h1Head {
+			segs = d.cutHead(segs)
+		}
+		if dec := d.lose(missing, missingWhy(ev)); dec != nil {
 			if p := decodeBody(dec, nil, false); p.Err != "" {
 				segs = append(segs, http1Segment{body: p})
 			}
@@ -164,14 +188,15 @@ var http1StartPrefix = regexp.MustCompile(`^(H(T(T(P(/(1(\.([01]( \d{0,3})?)?)?)
 // startLinePrefix reports whether b, a call's data, could be the first part
 // of a start line that the next call completes.
 func startLinePrefix(b []byte) bool {
-	return len(b) < 256 && http1StartPrefix.Match(b)
+	return len(b) > 0 && len(b) <= maxHTTP1Head && http1StartPrefix.Match(bytes.TrimSuffix(b, []byte("\r")))
 }
 
-func (conn *http1Conn) add(d *http1Dir, data []byte, pool *bodyPool) []http1Segment {
+func (conn *http1Conn) add(d *http1Dir, data []byte, at time.Time, pool *bodyPool) []http1Segment {
 	var segs []http1Segment
 	for len(data) > 0 {
 		switch d.state {
 		case h1Start:
+			d.started = at
 			if !startsHTTP1(data) && conn.wsEarly(d) {
 				continue
 			}
@@ -185,9 +210,12 @@ func (conn *http1Conn) add(d *http1Dir, data []byte, pool *bodyPool) []http1Segm
 			end := headEnd(data)
 			if end < 0 {
 				m, _ := parseHTTP1(data)
+				if len(data) > maxHTTP1Head {
+					return append(segs, http1Segment{msg: &m, cut: true})
+				}
 				d.head = append(d.head[:0], data...)
 				d.state = h1Head
-				return append(segs, http1Segment{msg: &m})
+				return append(segs, http1Segment{msg: &m, begun: data})
 			}
 			m, _ := parseHTTP1(data[:end])
 			conn.startBody(d, m, pool)
@@ -198,10 +226,12 @@ func (conn *http1Conn) add(d *http1Dir, data []byte, pool *bodyPool) []http1Segm
 			d.head = append(d.head, data...)
 			end := headEnd(d.head)
 			if end < 0 {
+				segs = append(segs, http1Segment{raw: data})
 				if len(d.head) > maxHTTP1Head {
+					segs = d.cutHead(segs)
 					d.head, d.state = nil, h1Start
 				}
-				return append(segs, http1Segment{raw: data})
+				return segs
 			}
 			m, ok := parseHTTP1(d.head[:end])
 			d.head = nil
@@ -210,7 +240,7 @@ func (conn *http1Conn) add(d *http1Dir, data []byte, pool *bodyPool) []http1Segm
 				return append(segs, http1Segment{raw: data[:end-old]})
 			}
 			conn.startBody(d, m, pool)
-			segs = append(segs, http1Segment{raw: data[:end-old], ends: d.headersOnly()})
+			segs = append(segs, http1Segment{raw: data[:end-old], assembled: &m, started: d.started, ends: d.headersOnly()})
 			data = data[end-old:]
 		case h1Length:
 			n := min(int64(len(data)), d.left)
@@ -260,6 +290,22 @@ func (conn *http1Conn) add(d *http1Dir, data []byte, pool *bodyPool) []http1Segm
 		default: // h1Gone
 			return append(segs, http1Segment{raw: data})
 		}
+	}
+	return segs
+}
+
+// cutHead makes do with what there is of a header block whose rest won't
+// come, on the last of segs, which ends with it: its start line still tells
+// which request or response it is, for pairing and filtering.
+func (d *http1Dir) cutHead(segs []http1Segment) []http1Segment {
+	if len(segs) == 0 { // nothing of this call was captured
+		segs = append(segs, http1Segment{})
+	}
+	last := &segs[len(segs)-1]
+	if last.msg != nil { // it began in this call
+		last.cut = true
+	} else if m, ok := parseHTTP1(d.head); ok {
+		last.assembled, last.started = &m, d.started
 	}
 	return segs
 }

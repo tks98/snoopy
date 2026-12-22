@@ -358,9 +358,9 @@ only when its connection closes, but for the first line of one that was
 streaming. A WebSocket handshake is shown when its response arrives, as
 `→ 101, websocket`, or on HTTP/2 and HTTP/3 as `CONNECT https://host/path
 HTTP/2 → 200, websocket` (another CONNECT's as `tunnel`); its messages
-aren't requests. `--count` counts
-requests then, by their last lines, and
-`--method`, `--path` and `--status` apply to them.
+aren't requests. `--count` counts completed exchanges, even if a single
+read finishes several. A streaming progress line does not count toward the
+limit. `--method`, `--path` and `--status` apply to these exchanges.
 
 Calls that carry nothing of the requests and responses, only what keeps the
 connection going (HTTP/2 `SETTINGS`, `WINDOW_UPDATE` and `PING`, QUIC
@@ -428,7 +428,18 @@ tcpdump reads the same stream, for its exact output format and its filters:
 sudo snoopy --quiet --pcap - | tcpdump -r - -nn -A 'port 443'
 ```
 
-QUIC (HTTP/3) packets aren't written to the pcap.
+QUIC (HTTP/3) packets aren't written to the pcap. When snoopy sees both
+ends of a connection it writes only one copy. A different TLS handle at
+the same local endpoint starts a new stream. Since snoopy does not see
+TCP closes, it reports how many such restarts it inferred. A connection
+through an HTTPS proxy runs inside the one to the proxy: it's a new stream
+too, and the outer one's ciphertext is left out from then on.
+
+For both pcap and HAR, choose a separate regular file for each output.
+Snoopy replaces existing files with private files (mode `0600`, subject
+to the umask), which belong to the user who ran `sudo`. It refuses directories, symlinks and devices. Use `-` to
+stream to stdout. A write or final flush failure makes snoopy exit with
+an error.
 
 ## HAR files
 
@@ -451,7 +462,11 @@ starts, then rewritten every few seconds as it changes (to a new file that
 replaces it, so it always holds a whole log), and once more when snoopy
 stops: a long run, or one that's killed, keeps what it captured. A large
 log is rewritten less often. `--har -` writes to stdout once, when snoopy
-stops. `--redact` applies to it as to the other outputs.
+stops. Even a run with no traffic starts with a fresh, empty log.
+Only matching entries count toward the 100,000-entry limit. With
+`--status`, snoopy waits for a final response before reserving a place.
+The log comment reports how many matches exceeded the limit.
+`--redact` applies to HAR as to the other outputs.
 
 A WebSocket connection is the entry of its upgrade request (an HTTP/1.1
 GET with its 101 response, or an HTTP/2 or HTTP/3 CONNECT with its 200),
@@ -499,14 +514,14 @@ Each line is one call to a TLS read or write function:
 | `captured` | Bytes captured; less than `size` when `truncated` is set (see `--max-size`). |
 | `incomplete` | Set when part of the payload was dropped because the ring buffer was full. Calls lost whole aren't output; snoopy says how many on stderr. |
 | `read_error` | Set when the payload couldn't be read from the process's memory. |
-| `data` / `data_base64` | The captured bytes: as a string if they are valid UTF-8, otherwise base64. With `--redact`, `data` is redacted and `data_base64` left out, since HTTP/2's and HTTP/3's headers are compressed in it. |
+| `data` / `data_base64` | The captured bytes: as a string if they are valid UTF-8, otherwise base64. HTTP filters omit these fields when the raw call would include unrelated or unassigned data. With `--redact`, `data` is redacted and `data_base64` left out, since HTTP/2's and HTTP/3's headers are compressed in it. |
 | `redacted` | Set with `--redact`. |
 | `answers` | With `--status`: the request the event's response answers, e.g. `POST /v1/charges`. |
 | `http1` | The HTTP/1.x in the data, piece by piece: a `request` (`method`, `target`, `version`, `headers`), a `response` (`version`, `status`, `reason`, `headers`), the `body` bytes of one (`bytes`, without chunked framing), or the rest of a header block an earlier event started (`headers`). `headers_incomplete` is set when a header block's end wasn't captured, and `end` on the piece that completes its message. With `--redact`, targets and headers are masked as in the text output. |
 | `http2` | The HTTP/2 frames in the data: `type`, `stream`, `length`, `flags`, `data_bytes`, `continued` (more of a DATA frame from an earlier call), decoded `headers` (`name`, `value`), `body` (see below), and on a gRPC stream's DATA frames the `grpc_messages` they completed (`method`, the call's path, if its request was seen; `request`, set for a request's messages; `type`, with `--proto`; `bytes`, `compressed`, and `protobuf`, the decoded fields a line each as in the text output, or an `error`). HPACK compresses headers against a table built up over the connection, so on a connection that started before snoopy, frames are followed from the first call that starts with one, and a header block has `headers_not_decoded` instead of `headers`. |
 | `http2_error` | Why HTTP/2 decoding stopped for this direction of the connection, e.g. because bytes weren't captured. Later events of it have no `http2`. |
 | `quic_frames`, `http3` | For a QUIC packet (`EVP_AEAD_CTX_seal`, `EVP_AEAD_CTX_open`, `ring::aead seal`, `ring::aead open`, `ngtcp2_crypto_encrypt`, `ngtcp2_crypto_decrypt`, `EVP_CipherUpdate`, `cipher.AEAD.Seal`, `cipher.AEAD.Open` and `AES_AEAD` events, whose data is the packet's decrypted frames): a summary of each frame, and the HTTP/3 frames its stream data completed: `type`, `stream`, `data_bytes`, decoded `headers`, an `error` if they couldn't be decoded, and `body` (see below). |
-| `sse_events` | For a `text/event-stream` body, on its `http1` body pieces and `http2` and `http3` DATA frames (and the trailers that end one): the server-sent events the bytes completed, each with `event` (its name, if it had one), `id` and `retry` if it had them, `data` (its data lines, joined by newlines), `comments`, `bytes` (its length in the body as decoded), and `truncated` (larger than 1 MiB, of which that much is kept) or `incomplete` (the body ended before it did). A comment on its own, which servers send to keep the connection open, is an event with only `comments`. With `--redact`, secrets in `data`, `id` and comments are masked. |
+| `sse_events` | For a `text/event-stream` body, on its `http1` body pieces and `http2` and `http3` DATA frames (and the trailers that end one): the server-sent events the bytes completed, each with `event` (its name, if it had one), `id` and `retry` if it had them, `data` (its data lines, joined by newlines), `comments`, `bytes` (its length in the body as decoded), and `truncated` (larger than 1 MiB, of which that much is kept) or `incomplete` (the body ended before it did). A comment on its own, which servers send to keep the connection open, is an event with only `comments`. With `--redact`, secrets in `event`, `data`, `id` and comments are masked. |
 | `websocket` | On a connection that switched to WebSocket, and on the `http2` and `http3` DATA frames of a stream that's a WebSocket (RFC 8441, RFC 9220), its frames in the data, or the parts of them: `opcode` (`text`, `binary`, `continuation`, `close`, `ping`, `pong`), `message` (a continuation frame's message type), `fin`, `masked`, `compressed` (permessage-deflate), `length` (the payload's), `continued` (more of a frame whose header was in an earlier event), `data_bytes`, the payload in this event, unmasked, as `payload` (UTF-8) or `payload_base64`, `close_code` and `close_reason`, and `end` on the frame that ends its message, and on a whole control frame. A compressed message's payload is in `body` (see below), on the frame that ends it. With `--redact`, payloads are masked as bodies are, and `payload_base64` left out. |
 | `websocket_error` | Why WebSocket decoding stopped for this direction of the connection (or of the HTTP/2 or HTTP/3 stream, on its DATA frame), e.g. because bytes of a frame header weren't captured. Later events of it have no `websocket`. |
 | `body` | For the bytes of a body with a `Content-Encoding` (gzip, deflate, br, zstd, or several): `content_encoding`, what they decompressed to as `decoded` (UTF-8) or `decoded_base64`, and an `error` once decompressing stops, e.g. because bytes weren't captured. On HTTP/2 and HTTP/3 frames, on the WebSocket frame that ends a compressed message (`permessage-deflate`), and on the event for HTTP/1.x, whose bodies snoopy follows from their headers through `Content-Length` or chunked framing. Bodies are decompressed up to 16 MiB each. |
@@ -531,7 +546,10 @@ kept with it. Since a request's status isn't known when it's sent,
 `--status` shows responses only, each with the request it answers (`[for
 POST /v1/charges]`, or `answers` in JSON). A request from before snoopy
 started has no method or path to match. With `--har`, whole entries are
-kept or left out; `--pcap` isn't filtered. A WebSocket connection's
+kept or left out. If one call carries parts of multiple exchanges, only
+matching segments or frames are shown. A split HTTP/1 header is matched
+once it is complete. `--pcap` includes all the captured TCP payloads
+regardless of HTTP filters. A WebSocket connection's
 messages go with the handshake's request, whose response's status is
 101 (on HTTP/2 and HTTP/3, 200). The summary at the end says how
 many calls were left out.
@@ -591,6 +609,12 @@ with `--pid`, which reports what `SSLSocket` and `SSLEngine` read and wrote
 ```sh
 sudo snoopy --java --pid "$(pgrep -f my-service.jar)"
 ```
+
+With `--comm`, the JVM must also match the process name or executable
+prefix. A mismatched explicit PID fails before the agent is installed.
+Snoopy sessions sharing the same procfs coordinate access to each JVM.
+Stop the first session before starting another. If that JVM has already
+loaded an older agent, restart it to pick up the updated hooks.
 
 The agent is two jars, `snoopy-agent.jar` and `snoopy-hooks.jar`, built
 into snoopy, also from `go install`. They're also in the release archives,
